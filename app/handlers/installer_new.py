@@ -443,7 +443,7 @@ async def start_invoice_ok(message: Message, state: FSMContext, db: Database) ->
     for inv in invoices:
         card = _build_inst_detail_card(inv)
         kb = InlineKeyboardBuilder()
-        kb.button(text="✅ Счёт ОК", callback_data=f"instok:view:{inv['id']}")
+        kb.button(text="🏁 Монтаж завершён", callback_data=f"instok:view:{inv['id']}")
         kb.button(text="⬅️ Назад", callback_data="inst_nav:home")
         kb.adjust(1)
         await message.answer(card, reply_markup=kb.as_markup())
@@ -481,19 +481,76 @@ async def invoice_ok_select(
 
     b = InlineKeyboardBuilder()
     if agreed:
-        b.button(text=f"✅ Ок ({agreed:,.0f}₽)", callback_data=f"instok:price_ok:{invoice_id}")
-    # Owner 24.11: менять стоимость можно только в двух местах — «В Работу»
-    # (при приёме счёта) и «Запрос ЗП» (сумма + обязательный комментарий).
-    # Кнопки «✏️ Изменить сумму» здесь больше нет.
+        # №338 (owner 30.11): «Сумма ок» согласует только стоимость — стадию
+        # меняет исключительно «🏁 Монтаж завершён».
+        # Owner 24.11: менять стоимость можно только в двух местах — «В Работу»
+        # (при приёме счёта) и «Запрос ЗП» (сумма + обязательный комментарий).
+        # Кнопки «✏️ Изменить сумму» здесь больше нет.
+        b.button(text=f"💲 Сумма ок ({agreed:,.0f}₽)", callback_data=f"instok:sum_ok:{invoice_id}")
+        b.button(text="🏁 Монтаж завершён", callback_data=f"instok:price_ok:{invoice_id}")
     b.adjust(1)
 
     await _ensure_reply_kb(cb, db, config)
     amount_str = f"<b>{agreed:,.0f}₽</b>" if agreed else "не указана"
     await cb.message.answer(  # type: ignore[union-attr]
-        f"📄 Счёт №{inv['invoice_number']} — <b>Счёт ОК</b>\n\n"
+        f"📄 Счёт №{inv['invoice_number']}\n\n"
         f"🔧 Стоимость монтажа: {amount_str}\n\n"
-        "<b>Согласовать стоимость:</b>",
+        "<b>Сумма ок</b> — согласовать стоимость (стадия не меняется).\n"
+        "<b>🏁 Монтаж завершён</b> — работы выполнены, объект в расчёт.",
         reply_markup=b.as_markup(),
+    )
+
+
+@router.callback_query(F.data.startswith("instok:sum_ok:"))
+async def invoice_ok_sum_ok(
+    cb: CallbackQuery, state: FSMContext, db: Database, config: Config,
+    notifier: Notifier, integrations: IntegrationHub,
+) -> None:
+    """№338 (owner 30.11): «Сумма ок» — согласование стоимости БЕЗ смены стадии.
+
+    Пишет montazh_agreed_amount (+аудит), пересчитывает открытую заявку ЗП —
+    но НЕ трогает installer_ok / montazh_stage: завершение монтажа теперь
+    только явной кнопкой «🏁 Монтаж завершён» (instok:price_ok)."""
+    if not await require_role_callback(cb, db, roles=[Role.INSTALLER]):
+        return
+    await cb.answer()
+    u = cb.from_user
+    if not u:
+        return
+    invoice_id = int(cb.data.split(":")[-1])  # type: ignore[union-attr]
+    inv = await db.get_invoice(invoice_id)
+    if not inv:
+        await cb.message.answer("❌ Счёт не найден.")  # type: ignore[union-attr]
+        await state.clear()
+        return
+
+    agreed = float(inv.get("montazh_agreed_amount") or 0)
+    if not agreed:
+        agreed = _calc_est_montazh(inv)
+        if agreed:
+            await db.conn.execute(
+                "UPDATE invoices SET montazh_agreed_amount = ? WHERE id = ?",
+                (agreed, invoice_id),
+            )
+            await db.conn.commit()
+            try:
+                await db.audit(
+                    actor_id=int(u.id), action="installer_price_agreed",
+                    entity="invoice", entity_id=str(invoice_id),
+                    payload={"agreed": agreed, "old": 0.0, "path": "instok:sum_ok"},
+                )
+            except Exception:
+                log.debug("instok sum_ok: audit failed inv=%s", invoice_id, exc_info=True)
+
+    await sync_open_zp_installer_request(
+        db, invoice_id, actor_id=u.id, reason="сумма согласована (монтаж не завершён)",
+        notifier=notifier, config=config, integrations=integrations,
+    )
+
+    await _ensure_reply_kb(cb, db, config)
+    await cb.message.answer(  # type: ignore[union-attr]
+        f"💲 Сумма согласована: <b>{agreed:,.0f}₽</b>\n"
+        "Стадия не меняется. Когда работы выполнены — «🏁 Монтаж завершён».",
     )
 
 
@@ -532,6 +589,16 @@ async def _finalize_invoice_ok(
     inv_check = await db.get_invoice(invoice_id)
     if not inv_check:
         await target_msg.answer("❌ Счёт не найден.")
+        await state.clear()
+        return None
+    # №338 (owner 30.11): завершать монтаж можно только со стадий, где Игорь
+    # реально в работе — assigned (не взял) и invoice_ok/invoice_end блокируются,
+    # чтобы «Монтаж завершён» не ставил «как будто закончил» по не начатому объекту.
+    if (inv_check.get("montazh_stage") or "none") not in ("in_work", "razmery_ok"):
+        await target_msg.answer(
+            "⚠️ Объект не в работе — завершить монтаж нельзя.\n"
+            "Сначала возьмите счёт в работу («🔨 В Работу»).",
+        )
         await state.clear()
         return None
     if inv_check.get("installer_ok") and inv_check.get("montazh_stage") in (
@@ -862,7 +929,7 @@ async def invoice_ok_price_input(
     message: Message, state: FSMContext, db: Database, config: Config,
     notifier: Notifier, integrations: IntegrationHub,
 ) -> None:
-    """Монтажник ввёл сумму → запись суммы + НЕМЕДЛЕННАЯ фиксация (фикс 16.07)."""
+    """Монтажник ввёл сумму → запись суммы (№338: только согласование, без стадии)."""
     if not message.from_user:
         return
     text = (message.text or "").strip().replace(" ", "").replace(",", "")
@@ -928,27 +995,13 @@ async def invoice_ok_price_input(
     )
 
     await _ensure_reply_kb_msg(message, db, config)
-    await message.answer(f"✅ Стоимость: <b>{agreed:,}₽</b>")
-    # Фикс 16.07 (инцидент КВ 9): фиксация СРАЗУ — не ждём комментария.
-    task_id = await _finalize_invoice_ok(
-        target_msg=message,
-        installer_id=message.from_user.id,
-        state=state,
-        db=db,
-        config=config,
-        notifier=notifier,
-        integrations=integrations,
-        invoice_id=invoice_id,
-        comment="",
-    )
-    if task_id is None:
-        return
-    await state.set_state(InstallerInvoiceOkSG.comment)
-    await state.update_data(invoice_id=invoice_id, instok_task_id=task_id)
+    # №338 (owner 30.11): ручной ввод суммы — ТОЛЬКО согласование стоимости,
+    # без смены стадии; завершение монтажа — отдельная кнопка «🏁 Монтаж завершён».
     await message.answer(
-        "💬 При желании добавьте <b>комментарий</b> к подтверждению "
-        "(или «—» — всё уже сохранено):",
+        f"💲 Сумма сохранена: <b>{agreed:,}₽</b>\n"
+        "Стадия не меняется. Когда работы выполнены — «🏁 Монтаж завершён».",
     )
+    await state.clear()
 
 
 @router.message(InstallerInvoiceOkSG.comment)
