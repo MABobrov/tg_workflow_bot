@@ -1204,6 +1204,7 @@ async def rp_chat_montazh(message: Message, state: FSMContext, db: Database) -> 
     b = InlineKeyboardBuilder()
     b.button(text=f"📋 Счета в работе ({n_in_work})", callback_data="rp_montazh:list_inwork")
     b.button(text=(f"➕ Счёт в монтаж 🔴{n_send}" if n_send else "➕ Счёт в монтаж"), callback_data="rp_montazh:send_to_work")
+    b.button(text="🗓 Календарь монтажей", callback_data="instcal:open")
     b.button(text="💬 Чат", callback_data="rp_montazh:chat")
     b.button(text="📐 Размеры", callback_data="rp_montazh:razmery")
     b.button(text="⬅️ Назад", callback_data="nav:home")

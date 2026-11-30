@@ -67,7 +67,7 @@ from ..states import (
     InstallerZpInitSG,
     InstallerZpSG,
 )
-from ..utils import answer_service, build_advance_history_card, build_deposit_history_card, build_installer_advance_card, build_installer_zp_invoiceok_card, build_task_done_card, card_addr, fmt_money, format_card_section, get_initiator_label, private_only_reply_markup, refresh_recipient_keyboard, tail_note, try_json_loads
+from ..utils import answer_service, build_advance_history_card, build_deposit_history_card, build_installer_advance_card, build_installer_zp_invoiceok_card, build_task_done_card, card_addr, fmt_money, format_card_section, get_initiator_label, has_any_role, private_only_reply_markup, refresh_recipient_keyboard, tail_note, try_json_loads
 from ._mirror import collect_attachment
 from .auth import require_role_callback, require_role_message
 from .money_guard import money_confirm_guard
@@ -1927,7 +1927,12 @@ async def installer_zp_price_ok(
 
 _INSTCAL_WEEKS = 3
 _INSTCAL_MAX_OBJECTS = 10
-_INSTCAL_ROLES = (Role.INSTALLER, Role.GD, Role.TD)
+# Календарь доступен монтажнику, ГД/ТД (карточка «Монтаж») и РП
+# (кнопка в «Монтажная гр.», слово владельца 30.11)
+_INSTCAL_ROLES = (Role.INSTALLER, Role.GD, Role.TD, Role.RP)
+# Кому приходит информационная карточка о зафиксированных днях
+# (слово владельца 30.11): Игорь + ГД + РП, кроме самого подтверждающего
+_INSTCAL_NOTIFY_ROLES = (Role.INSTALLER, Role.GD, Role.TD, Role.RP)
 
 
 async def _instcal_active_objects(db: Database) -> list[dict]:
@@ -2011,7 +2016,11 @@ async def _instcal_open(
     if not objs_raw:
         return None
     objs = [
-        {"id": o["id"], "invoice_number": (o.get("invoice_number") or "").strip()}
+        {
+            "id": o["id"],
+            "invoice_number": (o.get("invoice_number") or "").strip(),
+            "address": (o.get("address") or "").strip(),
+        }
         for o in objs_raw[:_INSTCAL_MAX_OBJECTS]
     ]
     nums = {str(o["id"]): str(k + 1) for k, o in enumerate(objs)}
@@ -2135,10 +2144,55 @@ async def installer_calendar_pick(
     await _instcal_render(cb, state)
 
 
+async def _instcal_notify(
+    notifier: Notifier, db: Database, confirmer_id: int,
+    objs: list[dict], day_map: dict, nums: dict,
+) -> None:
+    """Информационная карточка о зафиксированных днях монтажа (слово владельца
+    30.11): Игорь + ГД + РП получают её при подтверждении — кроме самого
+    подтверждающего. Карточка эталонного дизайна: объект, № счёта, адрес,
+    числа, на которые намечен монтаж."""
+    rows = []
+    for o in objs:
+        oid = o["id"]
+        days = sorted(iso for iso, ids in day_map.items() if oid in ids)
+        if not days:
+            continue
+        num = o["invoice_number"] or f"#{oid}"
+        addr = (o.get("address") or "").strip() or "—"
+        days_view = ", ".join(
+            date.fromisoformat(x).strftime("%d.%m.%Y") for x in days
+        )
+        rows.append(f"  {num} · {addr[:24]}\n  → {days_view}")
+    if not rows:
+        return
+    text = format_card_section(
+        emoji="🗓", title="Дни монтажа зафиксированы",
+        items=[("🔨 Объектов", str(len(rows)))],
+        total="Календарь монтажей",
+        total_label="Подробнее",
+    ) + "\n<pre>" + "\n".join(rows) + "</pre>"
+    recipients: set[int] = set()
+    try:
+        for u in await db.list_users(limit=1000):
+            if not u.is_active or u.telegram_id == confirmer_id:
+                continue
+            if has_any_role(u.role, set(_INSTCAL_NOTIFY_ROLES)):
+                recipients.add(int(u.telegram_id))
+    except Exception as e:
+        log.warning("instcal notify: list_users failed: %s", e)
+        return
+    for uid in sorted(recipients):
+        try:
+            await notifier.safe_send(uid, text)
+        except Exception as e:
+            log.warning("instcal notify: send to %s failed: %s", uid, e)
+
+
 @router.callback_query(F.data == "instcal:confirm")
 async def installer_calendar_confirm(
     cb: CallbackQuery, db: Database, state: FSMContext,
-    integrations: IntegrationHub,
+    integrations: IntegrationHub, notifier: Notifier,
 ) -> None:
     if not await require_role_callback(cb, db, roles=list(_INSTCAL_ROLES)):
         return
@@ -2203,6 +2257,7 @@ async def installer_calendar_confirm(
                 screen + "\n<pre>" + "\n".join(rows) + "</pre>")
         except Exception:
             await cb.message.answer(screen)  # type: ignore[union-attr]
+    await _instcal_notify(notifier, db, cb.from_user.id, objs, day_map, nums)
     await state.update_data(
         instcal_map=None, instcal_nums=None, instcal_objs=None, instcal_pick=None,
     )
