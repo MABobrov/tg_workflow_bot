@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import re
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from dataclasses import dataclass
 from threading import RLock
 from typing import Any
@@ -4587,6 +4587,17 @@ class GoogleSheetsService:
         n = (week - 1) * 7 + col
         return f"=DAY(TODAY()-WEEKDAY(TODAY();2)+1+{n})"
 
+    IGOR_MONTAZH_LABEL = "Монтаж 1"  # группа 1 = Игорь (группа 2 = «Наёмники»)
+
+    def _igor_cell_for_date(self, d: date) -> tuple[int, int] | None:
+        """Клетка сетки (неделя 1–3, колонка 0–6 Пн–Вс) для даты относительно
+        понедельника текущей недели. Даты вне окна 3 недель → None (пропуск)."""
+        monday = date.today() - timedelta(days=date.today().weekday())
+        diff = (d - monday).days
+        if not 0 <= diff < 21:
+            return None
+        return diff // 7 + 1, diff % 7
+
     def build_igor_organizer_sync(self) -> bool:
         """Построить секции календаря «Органайзер Игорь»: счёт/адрес (авто, A/B),
         шапка дней недели, числа месяца (авто-формулы), строка дней монтажника
@@ -4641,6 +4652,27 @@ class GoogleSheetsService:
                 }
             })
         sp.client.batch_update(sp.id, {"requests": rules})
+        # Подсветка клеток с надписью «Монтаж …» (текстовая клетка не матчится
+        # числовым MATCH-правилом) — одно правило на все секции.
+        text_ranges = [
+            {"sheetId": ws.id, "startRowIndex": self._igor_sec_row(i) + 2,
+             "endRowIndex": self._igor_sec_row(i) + 5,
+             "startColumnIndex": 1, "endColumnIndex": 8}
+            for i in range(self.IGOR_SECTIONS)
+        ]
+        sp.client.batch_update(sp.id, {"requests": [{
+            "addConditionalFormatRule": {
+                "rule": {
+                    "ranges": text_ranges,
+                    "booleanRule": {
+                        "condition": {"type": "TEXT_CONTAINS",
+                                      "values": [{"userEnteredValue": "Монтаж"}]},
+                        "format": {"backgroundColor": {"red": 0.85, "green": 0.95, "blue": 0.75}},
+                    },
+                },
+                "index": len(rules),
+            }
+        }]})
         back = ws.get_values(f"A{self._igor_sec_row(0)}:H{self._igor_sec_row(0) + 4}")
         log.info("Igor organizer built: sections=%d range=%s back0=%s",
                  self.IGOR_SECTIONS, rng, str(back[0])[:80])
@@ -4672,14 +4704,34 @@ class GoogleSheetsService:
             return False
         nums = ",".join(str(n) for n in day_numbers)
         texts = ", ".join(str(t) for t in day_texts)
+        # Клетки сетки с надписью «Монтаж 1» (№347): даты → недели 1–3/колонки B–H.
+        cells: set[tuple[int, int]] = set()
+        for t in day_texts:
+            try:
+                wc = self._igor_cell_for_date(datetime.strptime(str(t).strip(), "%d.%m.%Y").date())
+                if wc:
+                    cells.add(wc)
+            except ValueError:
+                log.warning("Igor organizer: не разобрана дата %r", t)
         for i, acc in enumerate(accs):
             r = self._igor_sec_row(i)
             if i == target:
                 ws.update_cell(r, 9, nums)   # I
                 ws.update_cell(r, 10, texts)  # J
+                # Сетка секции: выбранные клетки — надпись, остальные — DAY-формула
+                # (восстанавливаем формулу в освободившихся клетках).
+                grid = [[self.IGOR_MONTAZH_LABEL if (w, c) in cells
+                         else self._igor_day_formula(w, c)
+                         for c in range(7)] for w in (1, 2, 3)]
+                ws.update(values=grid, range_name=f"B{r + 2}:H{r + 4}",
+                          value_input_option="USER_ENTERED")
             elif str(acc).strip() == str(invoice_number).strip():
                 ws.update_cell(r, 9, "")
                 ws.update_cell(r, 10, "")
+                # Слот освобождён — вернуть DAY-формулы во все клетки секции
+                grid = [[self._igor_day_formula(w, c) for c in range(7)] for w in (1, 2, 3)]
+                ws.update(values=grid, range_name=f"B{r + 2}:H{r + 4}",
+                          value_input_option="USER_ENTERED")
         back = ws.cell(self._igor_sec_row(target), 9).value or ""
         log.info("Igor days written: %s -> I%d=%s", invoice_number, self._igor_sec_row(target), back)
         return True
