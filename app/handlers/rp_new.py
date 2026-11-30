@@ -521,7 +521,7 @@ async def _build_rp_sent_invoices_card(
     width = max(raw) if raw else 30
 
     def _rline(lbl: str, val: str) -> str:
-        pad = max(1, width - vw(INDENT) - vw(lbl) - vw(val))
+        pad = max(1, width - 1 - vw(INDENT) - vw(lbl) - vw(val))  # №341: 1 символ до края
         return f"{INDENT}{lbl}{' ' * pad}{val}"
 
     rule = INDENT + "━" * max(3, width - vw(INDENT))
@@ -790,7 +790,7 @@ async def _rp_cancel_gd_card(db: Database, task: dict, reason: str) -> str:
         + [vw(indent) + vw(row) for row in left]
         + [38]
     )
-    pad = max(1, width - vw(indent) - vw(head) - vw(money))
+    pad = max(1, width - 1 - vw(indent) - vw(head) - vw(money))  # №341: 1 символ до края
     lines = [f"{indent}{head}{' ' * pad}{money}"]
     lines += [f"{indent}{row}" for row in left]
 

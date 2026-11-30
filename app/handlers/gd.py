@@ -369,7 +369,7 @@ async def _build_gd_invoices_view(db: Database, user_id: int):
     width = max(raw) if raw else 30
 
     def _rline(lbl: str, val: str) -> str:
-        pad = max(1, width - vw(INDENT) - vw(lbl) - vw(val))
+        pad = max(1, width - 1 - vw(INDENT) - vw(lbl) - vw(val))  # №341: 1 символ до края
         return f"{INDENT}{lbl}{' ' * pad}{val}"
 
     def _rule() -> str:

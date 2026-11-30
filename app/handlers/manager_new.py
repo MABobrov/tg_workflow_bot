@@ -2008,7 +2008,7 @@ async def _build_invoice_end_cards(
         """
         if not value:
             return f"{_GD_IND}{label}"
-        pad = max(1, _GD_W - _vw(_GD_IND) - _vw(label) - _vw(value))
+        pad = max(1, _GD_W - 1 - _vw(_GD_IND) - _vw(label) - _vw(value))  # №341: 1 символ до края
         return f"{_GD_IND}{label}{' ' * pad}{value}"
 
     def _gd_wrap(text: str) -> list[str]:

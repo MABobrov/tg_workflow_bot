@@ -211,9 +211,19 @@ async def start_order_materials(message: Message, state: FSMContext, db: Databas
     # №149: допзаказ помечается, чтобы РП отличал его от основного заказа материалов
     await state.update_data(order_extra=False)
     await state.set_state(InstallerOrderMaterialsSG.invoice_pick)
+    # №341 (owner 30.11): карточка-экран раздела — эталон, кнопки под ней.
+    items = [
+        (f"№{inv.get('invoice_number') or inv['id']}", card_addr(inv.get("object_address")))
+        for inv in invoices[:10]
+    ]
+    screen = format_card_section(
+        emoji="📦", title="Заказ материалов",
+        items=items or [("Счетов в работе", "0")],
+        total=f"{len(invoices)} шт.",
+        total_label="В работе",
+    )
     await message.answer(
-        "📦 <b>Заказ материалов</b>\n\n"
-        "Выберите счёт для привязки заказа или пропустите:",
+        f"{screen}\nВыберите счёт для привязки заказа:",
         reply_markup=b.as_markup(),
     )
 
@@ -402,9 +412,19 @@ async def start_order_extra(message: Message, state: FSMContext, db: Database) -
     # №149: допзаказ помечается, чтобы РП отличал его от основного заказа материалов
     await state.update_data(order_extra=True)
     await state.set_state(InstallerOrderMaterialsSG.invoice_pick)
+    # №341 (owner 30.11): карточка-экран раздела — эталон, кнопки под ней.
+    items = [
+        (f"№{inv.get('invoice_number') or inv['id']}", card_addr(inv.get("object_address")))
+        for inv in invoices[:10]
+    ]
+    screen = format_card_section(
+        emoji="📦", title="Заказ доп. материалов",
+        items=items or [("Счетов в работе", "0")],
+        total=f"{len(invoices)} шт.",
+        total_label="В работе",
+    )
     await message.answer(
-        "📦 <b>Заказ доп.материалов</b>\n\n"
-        "Выберите счёт для привязки или пропустите:",
+        f"{screen}\nВыберите счёт для привязки или «Без привязки»:",
         reply_markup=b.as_markup(),
     )
 
@@ -440,6 +460,20 @@ async def start_invoice_ok(message: Message, state: FSMContext, db: Database) ->
         return
 
     await state.set_state(InstallerInvoiceOkSG.select_invoice)
+    # №341 (owner 30.11): карточка-экран раздела — сводка до карточек объектов.
+    items = [
+        (f"№{inv.get('invoice_number') or inv['id']}",
+         f"{float(inv.get('montazh_agreed_amount') or 0):,.0f}₽".replace(",", " "))
+        for inv in invoices[:10]
+    ]
+    screen = format_card_section(
+        emoji="🏁", title="Монтаж завершён",
+        items=items, total=f"{len(invoices)} шт.",
+        total_label="В работе",
+    )
+    await message.answer(
+        f"{screen}\nНиже объекты — завершайте только выполненные:",
+    )
     for inv in invoices:
         card = _build_inst_detail_card(inv)
         kb = InlineKeyboardBuilder()
@@ -1166,12 +1200,16 @@ async def start_razmery_ok(message: Message, state: FSMContext, db: Database) ->
     b.button(text="⬅️ Назад", callback_data="inst_nav:home")
     b.adjust(1)
 
-    text = "📐 <b>Размеры ОК</b>\n\n"
-    if send_list:
-        text += f"📤 Отправить бланк ({len(send_list)})\n"
+    # №341 (owner 30.11): карточка-экран раздела — эталон, кнопки под ней.
+    items = [("📤 Отправить бланк", f"{len(send_list)} шт.")]
     if check_list:
-        text += f"📋 На проверке ({len(check_list)})\n"
-    await message.answer(text, reply_markup=b.as_markup())
+        items.append(("📋 На проверке", f"{len(check_list)} шт."))
+    screen = format_card_section(
+        emoji="📐", title="Размеры ОК",
+        items=items, total=f"{len(send_list) + len(check_list)} шт.",
+        total_label="Всего",
+    )
+    await message.answer(screen, reply_markup=b.as_markup())
 
 
 # --- Mat init: toggle / done ---
@@ -1620,7 +1658,17 @@ async def installer_my_objects(message: Message, db: Database) -> None:
     ]
 
     total = len(in_work) + len(waiting) + len(archive)
-    text = f"📌 <b>Мои объекты</b> · {total} шт.\n"
+    # №341 (owner 30.11): карточка-экран раздела — эталон, кнопки под ней.
+    screen = format_card_section(
+        emoji="📌", title="Мои объекты",
+        items=[
+            ("🔨 В работе", f"{len(in_work)} шт."),
+            ("✅ Ожидает расчёт", f"{len(waiting)} шт."),
+            ("📦 Архив", f"{len(archive)} шт."),
+        ],
+        total=f"{total} шт.",
+        total_label="Всего",
+    )
 
     b = InlineKeyboardBuilder()
     b.button(text=f"🔨 В работе ({len(in_work)})", callback_data="instobj:cat:work")
@@ -1629,7 +1677,7 @@ async def installer_my_objects(message: Message, db: Database) -> None:
     b.button(text="⬅️ Назад", callback_data="inst_nav:home")
     b.adjust(1)
 
-    await message.answer(text, reply_markup=b.as_markup())
+    await message.answer(screen, reply_markup=b.as_markup())
 
 
 @router.callback_query(F.data.startswith("instobj:cat:"))
@@ -1899,7 +1947,17 @@ async def installer_objects_back(cb: CallbackQuery, db: Database) -> None:
     ]
 
     total = len(in_work) + len(waiting) + len(archive)
-    text = f"📌 <b>Мои объекты</b> · {total} шт.\n"
+    # №341 (owner 30.11): карточка-экран раздела — эталон (та же, что при входе).
+    text = format_card_section(
+        emoji="📌", title="Мои объекты",
+        items=[
+            ("🔨 В работе", f"{len(in_work)} шт."),
+            ("✅ Ожидает расчёт", f"{len(waiting)} шт."),
+            ("📦 Архив", f"{len(archive)} шт."),
+        ],
+        total=f"{total} шт.",
+        total_label="Всего",
+    )
 
     b = InlineKeyboardBuilder()
     b.button(text=f"🔨 В работе ({len(in_work)})", callback_data="instobj:cat:work")
@@ -3372,14 +3430,20 @@ async def start_daily_report(message: Message, state: FSMContext, db: Database) 
         return
     await state.clear()
     await state.set_state(InstallerDailyReportSG.text)
+    # №341 (owner 30.11): карточка-экран раздела — эталон, кнопки/шаги под ней.
+    screen = format_card_section(
+        emoji="📝", title="Отчёт за день",
+        items=[
+            ("Объект", "—"),
+            ("Что сделано", "—"),
+            ("Проблемы", "—"),
+            ("Простой", "—"),
+        ],
+        total="одним сообщением",
+        total_label="Формат",
+    )
     await message.answer(
-        "📝 <b>Отчёт за день</b>\n\n"
-        "Заполните:\n"
-        "• Объект\n"
-        "• Что сделано\n"
-        "• Проблемы\n"
-        "• Простой\n\n"
-        "Напишите одним сообщением:"
+        f"{screen}\nЗаполните всё одним сообщением:",
     )
 
 
@@ -3513,9 +3577,18 @@ async def installer_in_work(message: Message, state: FSMContext, db: Database, c
     b.button(text="⬅️ Назад", callback_data="inst_nav:home")
     b.adjust(1)
 
+    # №341 (owner 30.11): карточка-экран раздела — эталон, кнопки под ней.
+    items = [
+        (f"№{inv.get('invoice_number') or inv['id']}", card_addr(inv.get("object_address")))
+        for inv in invoices[:10]
+    ]
+    screen = format_card_section(
+        emoji="🔨", title="В Работу — к принятию",
+        items=items, total=f"{len(invoices)} шт.",
+        total_label="Назначено",
+    )
     await message.answer(
-        f"🔨 <b>В Работу</b> ({len(invoices)})\n\n"
-        "Счета, назначенные вам. Нажмите для просмотра и подтверждения:",
+        f"{screen}\nНажмите счёт, чтобы посмотреть и принять:",
         reply_markup=b.as_markup(),
     )
 

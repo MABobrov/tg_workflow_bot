@@ -2762,7 +2762,7 @@ async def _build_gd_debts_section(db: "Database") -> str:
                 f"{_pl(typ, W_TYPE)}{_pl(date, W_DATE)}{_pr(debt, W_DEBT)}")
 
     def _foot(label: str, val: str) -> str:
-        pad = max(1, BODY_WIDTH - len(label) - len(val))
+        pad = max(1, BODY_WIDTH - 1 - len(label) - len(val))  # №341: 1 символ до края
         return f"{INDENT}{label}{' ' * pad}{val}"
 
     head = _row("Объект", "Этап", "Тип", "Дата", "Долг")
@@ -3374,9 +3374,9 @@ async def _build_gd_balance_section(
     sep = "━" * (BODY_WIDTH - 3)
     lines.append(f"{INDENT}{sep}")
 
-    pad_b = max(1, BODY_WIDTH - len(title_ru) - len(bal_str))
-    pad_d = max(1, BODY_WIDTH - len(debt_label) - len(debt_str))
-    pad_f = max(1, BODY_WIDTH - len(forecast_label) - len(fcast_str))
+    pad_b = max(1, BODY_WIDTH - 1 - len(title_ru) - len(bal_str))  # №341: 1 символ до края
+    pad_d = max(1, BODY_WIDTH - 1 - len(debt_label) - len(debt_str))
+    pad_f = max(1, BODY_WIDTH - 1 - len(forecast_label) - len(fcast_str))
     lines.append(f"{INDENT}{title_ru}{' ' * pad_b}{bal_str}")
     lines.append(f"{INDENT}{debt_label}{' ' * pad_d}{debt_str}")
     lines.append(f"{INDENT}{forecast_label}{' ' * pad_f}{fcast_str}")
@@ -4312,14 +4312,15 @@ def format_card_section(
                 body_lines.append(f"{INDENT}{label}")
         else:
             used = len(INDENT) + len(label) + len(value)
-            if used >= width:
-                # Стандарт width=32 (owner 15.11): паддинг НИКОГДА не выносит
-                # строку за ширину — иначе value уезжает на вторую строку.
-                # Не влезает — рендерим без колонки, но одной строкой.
-                body_lines.append(f"{INDENT}{label}: {value}" if value else f"{INDENT}{label}")
+            # №341 (owner 30.11): правый край — ОДИН символ запаса после значения
+            # (перенос строки с данными — грубейшая ошибка). Значение заканчивается
+            # на колонке width-1, не прижимается к краю.
+            free = (width - 1) - used
+            if free >= 1:
+                body_lines.append(f"{INDENT}{label}{' ' * free}{value}")
             else:
-                pad_n = max(1, width - used)
-                body_lines.append(f"{INDENT}{label}{' ' * pad_n}{value}")
+                # Не влезает с запасом — рендерим без колонки, но одной строкой.
+                body_lines.append(f"{INDENT}{label}: {value}" if value else f"{INDENT}{label}")
 
     foot_rows: list[tuple[str, str]] = []
     if footer is not None:
@@ -4336,18 +4337,19 @@ def format_card_section(
                 body_lines.append(f"{INDENT}{flabel}: {fvalue}" if fvalue else f"{INDENT}{flabel}")
             else:
                 used = len(INDENT) + len(flabel) + len(fvalue)
-                if used >= width:
+                # №341 (owner 30.11): тот же правый край — один символ запаса.
+                free = (width - 1) - used
+                if free >= 1:
+                    body_lines.append(f"{INDENT}{flabel}{' ' * free}{fvalue}")
+                else:
                     # Тот же гарант «без переноса», что и у обычных строк.
                     body_lines.append(f"{INDENT}{flabel}: {fvalue}" if fvalue else f"{INDENT}{flabel}")
-                else:
-                    pad_n = max(1, width - used)
-                    body_lines.append(f"{INDENT}{flabel}{' ' * pad_n}{fvalue}")
 
-    # Стандарт width=32 (owner 15.11 «дорежь и адреса»): НИ одна строка тела
-    # не длиннее width — длинные значения (адреса и пр.) режем с «…», чтобы
-    # информация не переносилась на вторую строку.
+    # Стандарт width=32 (owner 15.11 «дорежь и адреса») + №341 (owner 30.11):
+    # НИ одна строка тела не длиннее width-1 — после последнего символа данных
+    # остаётся один символ до правого края; длинные значения режем с «…».
     body_lines = [
-        ln if len(ln) <= width else ln[: width - 1] + "…" for ln in body_lines
+        ln if len(ln) <= width - 1 else ln[: width - 2] + "…" for ln in body_lines
     ]
     body = "\n".join(body_lines)
     return f"{header}\n<pre>{body}</pre>"
