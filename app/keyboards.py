@@ -149,6 +149,7 @@ INST_BTN_INVOICE_OK = "🏁 Монтаж завершён"
 INST_BTN_RAZMERY_OK = "📐 Размеры ОК"
 INST_BTN_ORDER_EXTRA = "📦 Заказ доп.материалов"
 INST_BTN_MY_OBJECTS = "📌 Мои объекты"
+INST_BTN_CALENDAR = "🗓 Мой календарь"
 INST_BTN_DAILY_REPORT = "📝 Отчёт за день"
 INST_BTN_IN_WORK = "🔨 В Работу"
 INST_BTN_GD_CONTACT = "📞 Связь с ГД"
@@ -226,9 +227,10 @@ def _role_primary_action_rows(role: str | None) -> list[list[str]]:
             [INST_BTN_INBOX, INST_BTN_IN_WORK],
             [INST_BTN_ORDER_MAT, INST_BTN_ORDER_EXTRA],
             [INST_BTN_INVOICE_OK, INST_BTN_RAZMERY_OK],
-            [INST_BTN_MY_OBJECTS, INST_BTN_DAILY_REPORT],
-            [INST_BTN_ZP, INST_BTN_GD_CONTACT],
-            [INST_BTN_SYNC, "📋 Все задачи"],
+            [INST_BTN_MY_OBJECTS, INST_BTN_CALENDAR],
+            [INST_BTN_DAILY_REPORT, INST_BTN_ZP],
+            [INST_BTN_GD_CONTACT, INST_BTN_SYNC],
+            ["📋 Все задачи"],
         ]
     if role == Role.GD:
         return [

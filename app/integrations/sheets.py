@@ -4550,3 +4550,163 @@ class GoogleSheetsService:
         return await asyncio.to_thread(
             self.write_cell_to_sheet_sync, sheet_name, row, col_1based, value,
         )
+
+    # --- №329 (owner 30.11): календарь монтажника Игоря — лист «Органайзер Игорь» ---
+
+    IGOR_ORG_SHEET = "Органайзер Игорь"
+    IGOR_SECTIONS = 10        # слоты объектов (по порядку INDEX FILTER @Bykanov)
+    IGOR_SEC_H = 8            # высота секции: счёт/адрес, шапка недели, 3 недели, запас
+    _IGOR_WEEKDAYS = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
+
+    def _igor_sec_row(self, idx: int) -> int:
+        return 4 + idx * self.IGOR_SEC_H
+
+    def _igor_filter_col(self, col: str, idx: int) -> str:
+        # INDEX FILTER по активным объектам @Bykanov из моста «экспортОРГ объекты»
+        return (
+            "=IFERROR(INDEX(FILTER('экспортОРГ объекты'!$" + col + "$2:$" + col + "$200;"
+            "'экспортОРГ объекты'!$Q$2:$Q$200=\"@Bykanov\";"
+            "'экспортОРГ объекты'!$F$2:$F$200<>\"ended\";"
+            "'экспортОРГ объекты'!$F$2:$F$200<>\"new\");" + str(idx + 1) + ");\"\")"
+        )
+
+    def _igor_addr_formula(self, idx: int) -> str:
+        # Правило адреса листа: Москва → улица, не Москва → город (A2 листа)
+        return (
+            "=IFERROR(LET(a;INDEX(FILTER('экспортОРГ объекты'!$C$2:$C$200;"
+            "'экспортОРГ объекты'!$Q$2:$Q$200=\"@Bykanov\";"
+            "'экспортОРГ объекты'!$F$2:$F$200<>\"ended\";"
+            "'экспортОРГ объекты'!$F$2:$F$200<>\"new\");" + str(idx + 1) + ");"
+            "IF(a=\"\";\"\";IF(OR(REGEXMATCH(a;\"[Гг]\\.\\s*[Мм]оскв\");REGEXMATCH(a;\"^[Мм]оскв\"));"
+            "IFERROR(REGEXEXTRACT(a;\"(?:[Гг]\\.\\s*)?[Мм]оскв[ауя][,\\s]+(.+)$\");a);"
+            "IFERROR(REGEXEXTRACT(a;\"(?:г|д|п)\\.\\s*([^,]+)\");a))));\"\")"
+        )
+
+    def _igor_day_formula(self, week: int, col: int) -> str:
+        # Число месяца: понедельник текущей недели + (неделя-1)*7 + смещение колонки
+        n = (week - 1) * 7 + col
+        return f"=DAY(TODAY()-WEEKDAY(TODAY();2)+1+{n})"
+
+    def build_igor_organizer_sync(self) -> bool:
+        """Построить секции календаря «Органайзер Игорь»: счёт/адрес (авто, A/B),
+        шапка дней недели, числа месяца (авто-формулы), строка дней монтажника
+        (I — числа для подсветки, J — даты текстом). Зелёная подсветка выбранных
+        дней — условное форматирование по списку в I (автоматически)."""
+        if not self.cfg.enabled:
+            return False
+        gc = self._get_client()
+        sp = gc.open_by_key(self.cfg.spreadsheet_id)
+        ws = sp.worksheet(self.IGOR_ORG_SHEET)
+        last = self._igor_sec_row(self.IGOR_SECTIONS - 1) + self.IGOR_SEC_H - 1  # 83
+        # 2D-массив A..J (10 колонок), строки 4..last
+        grid: list[list[str]] = []
+        for i in range(self.IGOR_SECTIONS):
+            r = self._igor_sec_row(i)
+            assert r == 4 + len(grid)
+            for rr in range(r, r + self.IGOR_SEC_H):
+                grid.append([""] * 10)
+            hdr = r - 4
+            grid[hdr][0] = self._igor_filter_col("A", i)
+            grid[hdr][1] = self._igor_addr_formula(i)
+            grid[hdr][8] = ""   # I: дни числами (пишет бот после «Подтвердить»)
+            grid[hdr][9] = ""   # J: даты текстом (пишет бот)
+            wd = hdr + 1
+            grid[wd][0] = "Нед"
+            for c, day in enumerate(self._IGOR_WEEKDAYS):
+                grid[wd][1 + c] = day
+            for w in (1, 2, 3):
+                row = grid[hdr + 1 + w]
+                row[0] = f"Нед {w}"
+                for c in range(7):
+                    row[1 + c] = self._igor_day_formula(w, c)
+        rng = f"A4:J{last}"
+        ws.update(values=grid, range_name=rng, value_input_option="USER_ENTERED")
+        # Условное форматирование: зелёный фон клетки дня, если число есть в списке I секции
+        rules = []
+        for i in range(self.IGOR_SECTIONS):
+            r = self._igor_sec_row(i)
+            grid_rng = f"B{r + 2}:H{r + 4}"
+            formula = (f"=ISNUMBER(MATCH(B{r + 2};SPLIT($I${r};\",\");0))")
+            rules.append({
+                "addConditionalFormatRule": {
+                    "rule": {
+                        "ranges": [{"sheetId": ws.id, "startRowIndex": r + 1, "endRowIndex": r + 4,
+                                    "startColumnIndex": 1, "endColumnIndex": 8}],
+                        "booleanRule": {
+                            "condition": {"type": "CUSTOM_FORMULA", "values": [{"userEnteredValue": formula}]},
+                            "format": {"backgroundColor": {"red": 0.85, "green": 0.95, "blue": 0.75}},
+                        },
+                    },
+                    "index": len(rules),
+                }
+            })
+        sp.client.batch_update(sp.id, {"requests": rules})
+        back = ws.get_values(f"A{self._igor_sec_row(0)}:H{self._igor_sec_row(0) + 4}")
+        log.info("Igor organizer built: sections=%d range=%s back0=%s",
+                 self.IGOR_SECTIONS, rng, str(back[0])[:80])
+        return True
+
+    async def build_igor_organizer(self) -> bool:
+        if not self.cfg.enabled:
+            return False
+        return await asyncio.to_thread(self.build_igor_organizer_sync)
+
+    def write_igor_days_sync(self, invoice_number: str, day_numbers: list[str], day_texts: list[str]) -> bool:
+        """Записать выбранные дни в секцию объекта (по № счёта в A секции).
+        I — числа месяца для зелёной подсветки, J — даты текстом. Прежние записи
+        этого счёта в других секциях стираются (объект мог сменить слот)."""
+        if not self.cfg.enabled:
+            return False
+        gc = self._get_client()
+        sp = gc.open_by_key(self.cfg.spreadsheet_id)
+        ws = sp.worksheet(self.IGOR_ORG_SHEET)
+        first = self._igor_sec_row(0)
+        last = self._igor_sec_row(self.IGOR_SECTIONS - 1)
+        accs = [ws.cell(self._igor_sec_row(i), 1).value or "" for i in range(self.IGOR_SECTIONS)]
+        target = None
+        for i, acc in enumerate(accs):
+            if str(acc).strip() == str(invoice_number).strip():
+                target = i
+        if target is None:
+            log.warning("Igor organizer: счёт %s не найден в секциях", invoice_number)
+            return False
+        nums = ",".join(str(n) for n in day_numbers)
+        texts = ", ".join(str(t) for t in day_texts)
+        for i, acc in enumerate(accs):
+            r = self._igor_sec_row(i)
+            if i == target:
+                ws.update_cell(r, 9, nums)   # I
+                ws.update_cell(r, 10, texts)  # J
+            elif str(acc).strip() == str(invoice_number).strip():
+                ws.update_cell(r, 9, "")
+                ws.update_cell(r, 10, "")
+        back = ws.cell(self._igor_sec_row(target), 9).value or ""
+        log.info("Igor days written: %s -> I%d=%s", invoice_number, self._igor_sec_row(target), back)
+        return True
+
+    async def write_igor_days(self, invoice_number: str, day_numbers: list[str], day_texts: list[str]) -> bool:
+        if not self.cfg.enabled:
+            return False
+        return await asyncio.to_thread(
+            self.write_igor_days_sync, invoice_number, day_numbers, day_texts,
+        )
+
+    def read_op_material_dates_sync(self, invoice_number: str) -> tuple[str, str]:
+        """Даты оплаты металл (I) и стекло (M) счёта из моста «экспортОРГ объекты»."""
+        if not self.cfg.enabled:
+            return "", ""
+        gc = self._get_client()
+        sp = gc.open_by_key(self.cfg.spreadsheet_id)
+        ws = sp.worksheet("экспортОРГ объекты")
+        vals = ws.get_values("A2:M200")
+        for row in vals:
+            if str(row[0]).strip() == str(invoice_number).strip():
+                metal = str(row[8]).strip() if len(row) > 8 else ""   # I: Дата опл. металл
+                glass = str(row[12]).strip() if len(row) > 12 else ""  # M: Дата опл. стекло
+                return metal, glass
+        return "", ""
+
+    async def read_op_material_dates(self, invoice_number: str) -> tuple[str, str]:
+        if not self.cfg.enabled:
+            return "", ""
+        return await asyncio.to_thread(self.read_op_material_dates_sync, invoice_number)

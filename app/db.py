@@ -825,6 +825,9 @@ class Database:
             # больше не нужна. См. tz-bot-tg-balance-monthly-migration.md.
             # --- Монтажник: инициализация ЗП и отслеживание материалов ---
             ("invoices", "materials_ordered", "INTEGER DEFAULT 0"),
+            # №329 (owner 30.11): дни монтажа, выбранные Игорем в календаре бота —
+            # JSON-список ISO-дат ["2026-12-05", ...]; источник для листа «Органайзер Игорь»
+            ("invoices", "montazh_days_json", "TEXT"),
             # Метка монт. группы 2 (Наёмники) хранится в переназначенном edo_task_id
             # (уже есть в CREATE TABLE) — отдельный столбец montazh_group не заводим.
             ("users", "zp_init_done", "INTEGER DEFAULT 0"),
@@ -4152,6 +4155,32 @@ class Database:
                 "UPDATE invoices SET montazh_stage = ?, updated_at = ? WHERE id = ?",
                 (stage, now, invoice_id),
             )
+        await self.conn.commit()
+
+    # --- №329: дни монтажа Игоря (календарь бота) ---
+
+    async def get_montazh_days(self, invoice_id: int) -> list[str]:
+        """Выбранные монтажником дни монтажа (ISO-даты, отсортированные)."""
+        cur = await self.conn.execute(
+            "SELECT montazh_days_json FROM invoices WHERE id = ?",
+            (invoice_id,),
+        )
+        row = await cur.fetchone()
+        if not row or not row["montazh_days_json"]:
+            return []
+        try:
+            raw = json.loads(row["montazh_days_json"])
+        except (TypeError, ValueError):
+            return []
+        return sorted(str(d) for d in raw if str(d))
+
+    async def set_montazh_days(self, invoice_id: int, days_iso: list[str]) -> None:
+        """Заменить набор выбранных дней монтажа у счёта."""
+        now = to_iso(utcnow())
+        await self.conn.execute(
+            "UPDATE invoices SET montazh_days_json = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(sorted(set(str(d) for d in days_iso)), ensure_ascii=False), now, invoice_id),
+        )
         await self.conn.commit()
 
     # --- Installer init helpers (ZP & materials) ---
