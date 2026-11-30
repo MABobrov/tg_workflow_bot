@@ -4683,6 +4683,43 @@ class GoogleSheetsService:
             return False
         return await asyncio.to_thread(self.build_igor_organizer_sync)
 
+    def _igor_ensure_text_rule(self, sp, ws) -> None:
+        """Добавить правило подсветки «Монтаж*» (TEXT_CONTAINS), если его ещё нет
+        на листе. Идемпотентно: при каждой записи дней проверяем наличие."""
+        try:
+            meta = sp.client.get(
+                f"/spreadsheets/{sp.id}?fields=sheets(data(conditionalFormats))"
+            )
+            rules = meta["sheets"][0].get("data", [{}])[0].get("conditionalFormats", [])
+            for rule in rules:
+                cond = rule.get("booleanRule", {}).get("condition", {})
+                if cond.get("type") == "TEXT_CONTAINS" and any(
+                    "Монтаж" in str(v.get("userEnteredValue", "")) for v in cond.get("values", [])
+                ):
+                    return
+        except Exception as e:
+            log.warning("Igor organizer: не удалось прочитать правила подсветки: %s", e)
+            return
+        text_ranges = [
+            {"sheetId": ws.id, "startRowIndex": self._igor_sec_row(i) + 2,
+             "endRowIndex": self._igor_sec_row(i) + 5,
+             "startColumnIndex": 1, "endColumnIndex": 8}
+            for i in range(self.IGOR_SECTIONS)
+        ]
+        sp.client.batch_update(sp.id, {"requests": [{
+            "addConditionalFormatRule": {
+                "rule": {
+                    "ranges": text_ranges,
+                    "booleanRule": {
+                        "condition": {"type": "TEXT_CONTAINS",
+                                      "values": [{"userEnteredValue": "Монтаж"}]},
+                        "format": {"backgroundColor": {"red": 0.85, "green": 0.95, "blue": 0.75}},
+                    },
+                },
+                "index": 100,
+            }
+        }]})
+
     def write_igor_days_sync(self, invoice_number: str, day_numbers: list[str], day_texts: list[str]) -> bool:
         """Записать выбранные дни в секцию объекта (по № счёта в A секции).
         I — числа месяца для зелёной подсветки, J — даты текстом. Прежние записи
@@ -4702,6 +4739,7 @@ class GoogleSheetsService:
         if target is None:
             log.warning("Igor organizer: счёт %s не найден в секциях", invoice_number)
             return False
+        self._igor_ensure_text_rule(sp, ws)
         nums = ",".join(str(n) for n in day_numbers)
         texts = ", ".join(str(t) for t in day_texts)
         # Клетки сетки с надписью «Монтаж 1» (№347): даты → недели 1–3/колонки B–H.
