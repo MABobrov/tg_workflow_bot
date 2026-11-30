@@ -45,6 +45,13 @@ class LeadSourceCb(CallbackData, prefix="leadsrc"):
     source: str  # key from SOURCE_OPTIONS
 
 
+class LeadCardCb(CallbackData, prefix="leadcard"):
+    """Кнопки карточки лида: позвонить, лид на расчет, выбор канала/абонента."""
+    lead_id: int
+    action: str  # call|calc|chan|assign|card
+    target: str = ""  # chan: phone|tg|wa|max ; assign: gd|rp|kv|kia
+
+
 class AdminUsersListCb(CallbackData, prefix="admlist"):
     offset: int = 0
 

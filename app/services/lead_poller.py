@@ -3,13 +3,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from datetime import timedelta
 from typing import Any
 
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from ..callbacks import LeadAssignCb, LeadCb, LeadSourceCb
+from ..callbacks import LeadCardCb
 from ..db import Database
 from ..enums import Role
 from ..integrations.amocrm import AmoCRMService
@@ -27,36 +28,200 @@ STATUS_SYNC_INTERVAL = 1800  # 30 minutes
 NOTIFY_STATUS_IDS = {58140186, 62065726, 58140190}
 
 
-def _fmt_lead_card(
+AVITO_SOURCES = {"Авито", "Авито зв", "Авито 2", "Авито 2 зв"}
+
+# Форма, с которой пришла заявка сайта (utm lead_source в заметке amoCRM).
+FORM_LABELS = {
+    "product_quiz": "Квиз",
+    "calculator": "Калькулятор",
+    "calculator_cabinet": "Калькулятор (кабинет)",
+    "exit_intent": "Всплывающее окно",
+    "test": "Тест",
+}
+
+_NOTE_FIELDS = {
+    "Имя": "name",
+    "Телефон": "phone",
+    "Город": "city",
+    "Ответить": "reply",
+    "Страница": "page",
+}
+
+
+def _parse_site_note(note: str | None) -> dict[str, str]:
+    """Поля заявки сайта из заметки «Новая заявка с сайта …»."""
+    out: dict[str, str] = {}
+    if not note:
+        return out
+    for raw in note.splitlines():
+        line = raw.strip()
+        if ":" not in line:
+            continue
+        label, _, value = line.partition(":")
+        field = _NOTE_FIELDS.get(label.strip())
+        value = value.strip()
+        if field and value and value != "-":
+            out[field] = value
+    m = re.search(r"lead_source=([A-Za-z0-9_]+)", note)
+    if m:
+        out["lead_source"] = m.group(1)
+    return out
+
+
+def _is_avito(lead_data: dict[str, Any]) -> bool:
+    if (lead_data.get("source") or "").strip() in AVITO_SOURCES:
+        return True
+    try:
+        tags = json.loads(lead_data.get("tags_json") or "[]")
+    except (TypeError, ValueError):
+        return False
+    return any(str(t).strip() in AVITO_SOURCES for t in tags)
+
+
+def _lead_name(lead_data: dict[str, Any], note: dict[str, str], avito: bool) -> str:
+    if note.get("name"):
+        return note["name"]
+    raw = (lead_data.get("contact_name") or "").strip()
+    if not raw:
+        raw = (lead_data.get("name") or "").strip()
+        raw = re.sub(r"^Сайт:\s*", "", raw).split(":")[0].strip()
+    if avito:
+        raw = re.sub(r"^\d+\.\s*", "", raw)
+        raw = re.sub(r"\s+(КВ|КИА|НПН|РП|ГД)$", "", raw)
+    return raw or "—"
+
+
+def _phone_digits(raw: str | None) -> str:
+    digits = re.sub(r"\D", "", raw or "")
+    if len(digits) == 11 and digits[0] == "8":
+        digits = "7" + digits[1:]
+    elif len(digits) == 10:
+        digits = "7" + digits
+    return digits
+
+
+def _fmt_phone(raw: str | None) -> str:
+    digits = _phone_digits(raw)
+    if len(digits) == 11 and digits[0] == "7":
+        return f"+7 {digits[1:4]} {digits[4:7]}-{digits[7:9]}-{digits[9:11]}"
+    return (raw or "").strip()
+
+
+def _lead_card_items(lead_data: dict[str, Any]) -> list[tuple[str, str]]:
+    """Строки карточки: имя, дата, форма, страница, ответ, город, телефон."""
+    note = _parse_site_note(lead_data.get("last_note"))
+    avito = _is_avito(lead_data)
+    items: list[tuple[str, str]] = [
+        ("Имя", _lead_name(lead_data, note, avito)),
+        ("Дата", format_dt_iso(lead_data.get("created_at"), "Europe/Moscow")),
+    ]
+    if not avito:
+        form = FORM_LABELS.get(note.get("lead_source") or "", "Финальный шаг")
+        items.append(("Источник", form))
+    for label, field in (("Страница", "page"), ("Ответить", "reply"), ("Город", "city")):
+        value = note.get(field)
+        if value:
+            items.append((label, value))
+    phone = _fmt_phone(note.get("phone") or lead_data.get("phone"))
+    if phone:
+        items.append(("Телефон", phone))
+    price = lead_data.get("price")
+    if avito and price:
+        items.append(("Бюджет", f"{int(price):,} ₽".replace(",", " ")))
+    return items
+
+
+def _lead_card_title(lead_data: dict[str, Any]) -> str:
+    where = "Лид с Авито" if _is_avito(lead_data) else "Лид с Сайта"
+    return f"{where} · не взят > {ESCALATION_MINUTES} минут"
+
+
+def _lead_card_text(
     lead_data: dict[str, Any],
     *,
-    emoji: str = "🔔",
-    title: str = "Новый лид",
-    extra_items: list[tuple[str, str]] | None = None,
+    emoji: str = "⚠️",
+    title: str | None = None,
 ) -> str:
-    """Эталон-блок лида (один <pre>). emoji/title параметризованы для эскалации.
-
-    extra_items — доп. строки (Дата/Клиент) для карточки эскалации; «Новый лид»
-    в work-chat остаётся без них (extra_items=None).
-    """
-    name = lead_data.get("name") or "—"
-    price = lead_data.get("price")
-    price_str = f"{int(price):,} ₽".replace(",", " ") if price else "—"
-    amo_id = lead_data.get("amo_lead_id") or lead_data.get("id", "?")
-    items = [
-        ("Название", str(name)),
-        ("Бюджет", price_str),
-        ("amoCRM ID", str(amo_id)),
-    ]
-    if extra_items:
-        items.extend(extra_items)
+    items = _lead_card_items(lead_data)
+    # Ширина по самой длинной строке, чтобы адрес страницы не обрезался.
+    longest = max(len(f"   {label}: {value}") for label, value in items)
     return format_card_section(
         emoji=emoji,
-        title=title,
+        title=title or _lead_card_title(lead_data),
         items=items,
         compact=True,
-        width=32,
+        width=max(32, min(48, longest + 2)),
     )
+
+
+def _lead_card_kb(lead_id: int) -> Any:
+    b = InlineKeyboardBuilder()
+    b.button(
+        text="📞 Позвонить",
+        callback_data=LeadCardCb(lead_id=lead_id, action="call").pack(),
+    )
+    b.button(
+        text="📊 Лид на расчет",
+        callback_data=LeadCardCb(lead_id=lead_id, action="calc").pack(),
+    )
+    b.adjust(2)
+    return b.as_markup()
+
+
+def _call_kb(lead_id: int) -> Any:
+    b = InlineKeyboardBuilder()
+    b.button(
+        text="📱 Телефон",
+        callback_data=LeadCardCb(lead_id=lead_id, action="chan", target="phone").pack(),
+    )
+    b.button(
+        text="Telegram",
+        callback_data=LeadCardCb(lead_id=lead_id, action="chan", target="tg").pack(),
+    )
+    b.button(
+        text="WhatsApp",
+        callback_data=LeadCardCb(lead_id=lead_id, action="chan", target="wa").pack(),
+    )
+    b.button(
+        text="MAX",
+        callback_data=LeadCardCb(lead_id=lead_id, action="chan", target="max").pack(),
+    )
+    b.button(
+        text="← Назад",
+        callback_data=LeadCardCb(lead_id=lead_id, action="card").pack(),
+    )
+    b.adjust(2, 2, 1)
+    return b.as_markup()
+
+
+def _calc_kb(lead_id: int) -> Any:
+    b = InlineKeyboardBuilder()
+    for target, label in (
+        ("gd", "ГД"),
+        ("rp", "РП"),
+        ("kv", "Менеджер КВ"),
+        ("kia", "Менеджер КИА"),
+    ):
+        b.button(
+            text=label,
+            callback_data=LeadCardCb(lead_id=lead_id, action="assign", target=target).pack(),
+        )
+    b.button(
+        text="← Назад",
+        callback_data=LeadCardCb(lead_id=lead_id, action="card").pack(),
+    )
+    b.adjust(2, 2, 1)
+    return b.as_markup()
+
+
+def _call_only_kb(lead_id: int) -> Any:
+    b = InlineKeyboardBuilder()
+    b.button(
+        text="📞 Позвонить",
+        callback_data=LeadCardCb(lead_id=lead_id, action="call").pack(),
+    )
+    b.adjust(1)
+    return b.as_markup()
 
 
 SOURCE_OPTIONS = {
@@ -75,56 +240,17 @@ SOURCE_OPTIONS = {
 }
 
 
-def _claim_kb(lead_id: int) -> Any:
-    """Inline keyboard: claim button + source selection for RP."""
-    b = InlineKeyboardBuilder()
-    b.button(
-        text="🙋 Взять лид в работу",
-        callback_data=LeadCb(lead_id=lead_id, action="claim").pack(),
-    )
-    for key, label in SOURCE_OPTIONS.items():
-        b.button(
-            text=f"🏷 {label}",
-            callback_data=LeadSourceCb(lead_id=lead_id, source=key).pack(),
-        )
-    # First row: claim button alone, then source buttons 3 per row
-    b.adjust(1, 3, 3, 3, 3)
-    return b.as_markup()
-
-
-async def _build_assign_kb(db: Database, lead_id: int) -> Any:
-    """Inline keyboard for RP/GD to assign lead to a specific manager."""
-    manager_roles = [Role.MANAGER, Role.MANAGER_KV, Role.MANAGER_KIA, Role.MANAGER_NPN]
-    seen_ids: set[int] = set()
-    managers = []
-    for role in manager_roles:
-        for user in await db.find_users_by_role(role, limit=20):
-            if user.telegram_id in seen_ids:
-                continue
-            seen_ids.add(user.telegram_id)
-            managers.append(user)
-    b = InlineKeyboardBuilder()
-    for m in managers:
-        label = f"@{m.username}" if m.username else (m.full_name or str(m.telegram_id))
-        b.button(
-            text=f"👤 {label}",
-            callback_data=LeadAssignCb(lead_id=lead_id, manager_id=m.telegram_id).pack(),
-        )
-    b.adjust(1)
-    return b.as_markup()
-
-
 async def _publish_lead(
     db: Database,
     notifier: Notifier,
     lead_row: dict[str, Any],
 ) -> None:
-    """Send lead card to work chat with claim button."""
+    """Send lead card with the two action buttons to the work chat."""
     if not notifier.workchat_events_enabled:
         return
 
-    text = _fmt_lead_card(lead_row)
-    kb = _claim_kb(int(lead_row["id"]))
+    text = _lead_card_text(lead_row, emoji="🔔", title="Новый лид")
+    kb = _lead_card_kb(int(lead_row["id"]))
 
     if not notifier.work_chat_id:
         log.warning("Cannot publish lead %s: no work_chat_id", lead_row["id"])
@@ -149,31 +275,17 @@ async def _escalate_lead(
     notifier: Notifier,
     lead_row: dict[str, Any],
 ) -> None:
-    """Notify RP and GD about unclaimed lead after 15 minutes.
+    """Notify RP and GD about an unclaimed lead after 15 minutes.
 
-    РП — карточка + «Назначьте менеджера вручную:» + кнопки назначения.
-    ГД — только карточка (без надписи и кнопок): назначение делает РП.
+    Обоим уходит одна и та же карточка с двумя кнопками: «Позвонить» и
+    «Лид на расчет» (взять себе или передать менеджеру).
     """
-    _esc_title = f"Лид не взят > {ESCALATION_MINUTES} мин"
-    extra: list[tuple[str, str]] = [
-        ("Дата", format_dt_iso(lead_row.get("created_at"), "Europe/Moscow")),
-    ]
-    _client = (lead_row.get("contact_name") or "").strip()
-    if _client:
-        extra.append(("Клиент", _client))
-    card = _fmt_lead_card(lead_row, emoji="⚠️", title=_esc_title, extra_items=extra)
-    rp_text = f"{card}\nНазначьте менеджера вручную:"
-    kb = await _build_assign_kb(db, int(lead_row["id"]))
+    card = _lead_card_text(lead_row)
+    kb = _lead_card_kb(int(lead_row["id"]))
 
-    # РП — карточка + надпись + кнопки назначения
-    rp_users = await db.find_users_by_role(Role.RP, limit=10)
-    for u in rp_users:
-        await notifier.safe_send(u.telegram_id, rp_text, reply_markup=kb)
-
-    # ГД — только карточка (без надписи «Назначьте…» и без кнопок назначения)
-    gd_users = await db.find_users_by_role(Role.GD, limit=10)
-    for u in gd_users:
-        await notifier.safe_send(u.telegram_id, card)
+    for role in (Role.RP, Role.GD):
+        for u in await db.find_users_by_role(role, limit=10):
+            await notifier.safe_send(u.telegram_id, card, reply_markup=kb)
 
     await db.set_lead_escalated(int(lead_row["id"]))
     log.info("Escalated unclaimed lead %s (amo=%s)", lead_row["id"], lead_row["amo_lead_id"])

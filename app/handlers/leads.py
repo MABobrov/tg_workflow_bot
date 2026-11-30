@@ -6,18 +6,33 @@ Inline buttons are attached to messages published by the lead_poller service.
 from __future__ import annotations
 
 import logging
+from datetime import timedelta
 
 from aiogram import F, Router
 from aiogram.types import CallbackQuery
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from ..callbacks import LeadAssignCb, LeadCb, LeadSourceCb
+from ..callbacks import LeadAssignCb, LeadCardCb, LeadCb, LeadSourceCb
 from ..config import Config
 from ..db import Database
-from ..enums import MANAGER_ROLES, Role
+from ..enums import MANAGER_ROLES, Role, TaskStatus, TaskType
 from ..integrations.amocrm import AmoCRMService
 from ..services.integration_hub import IntegrationHub
+from ..services.lead_poller import (
+    _call_kb,
+    _call_only_kb,
+    _calc_kb,
+    _fmt_phone,
+    _is_avito,
+    _lead_card_items,
+    _lead_card_kb,
+    _lead_card_text,
+    _lead_name,
+    _parse_site_note,
+    _phone_digits,
+)
 from ..services.notifier import Notifier
-from ..utils import parse_roles
+from ..utils import parse_roles, refresh_recipient_keyboard, to_iso, utcnow
 
 log = logging.getLogger(__name__)
 router = Router()
@@ -338,3 +353,261 @@ async def lead_set_source(
 
     await cb.answer(f"Источник: {source_label}")
     log.info("Lead %s source set to '%s' by @%s", lead_id, source_label, u.username)
+
+
+# ==================== LEAD CARD: CALL / LEAD TO CALC ====================
+
+LEAD_CARD_ROLES = {Role.GD, Role.RP}
+
+CALL_TARGETS = {
+    "gd": Role.GD,
+    "rp": Role.RP,
+    "kv": Role.MANAGER_KV,
+    "kia": Role.MANAGER_KIA,
+}
+
+CALL_TASK_TYPES = {
+    "gd": TaskType.GD_TASK,
+    "rp": TaskType.LEAD_TO_PROJECT,
+    "kv": TaskType.ASSIGN_LEAD,
+    "kia": TaskType.ASSIGN_LEAD,
+}
+
+CALL_TARGET_LABELS = {
+    "gd": "ГД",
+    "rp": "РП",
+    "kv": "Менеджер КВ",
+    "kia": "Менеджер КИА",
+}
+
+
+def _user_label(user: object | None) -> str:
+    if user is None:
+        return "—"
+    username = getattr(user, "username", None)
+    if username:
+        return f"@{username}"
+    return getattr(user, "full_name", None) or str(getattr(user, "telegram_id", "—"))
+
+
+async def _lead_card_allowed(cb: CallbackQuery, db: Database, config: Config) -> bool:
+    """Карточку лида с кнопками видят и нажимают только ГД и РП."""
+    u = cb.from_user
+    if not u:
+        return False
+    if u.id in (config.admin_ids or set()):
+        return True
+    row = await db.get_user_optional(u.id)
+    if not row or not row.is_active:
+        await cb.answer("Нет доступа к боту.", show_alert=True)
+        return False
+    if not (parse_roles(row.role) & LEAD_CARD_ROLES):
+        await cb.answer("Карточку видят только ГД и РП.", show_alert=True)
+        return False
+    return True
+
+
+@router.callback_query(LeadCardCb.filter(F.action.in_({"call", "calc", "card"})))
+async def lead_card_menu(
+    cb: CallbackQuery,
+    callback_data: LeadCardCb,
+    db: Database,
+    config: Config,
+) -> None:
+    """Переключение клавиатуры карточки: звонок / выбор абонента / назад."""
+    if not await _lead_card_allowed(cb, db, config):
+        return
+    builder = {"call": _call_kb, "calc": _calc_kb}.get(callback_data.action, _lead_card_kb)
+    try:
+        if cb.message:
+            await cb.message.edit_reply_markup(reply_markup=builder(callback_data.lead_id))
+    except Exception:
+        log.warning("Failed to switch lead card keyboard (lead %s)", callback_data.lead_id)
+    await cb.answer()
+
+
+@router.callback_query(LeadCardCb.filter(F.action == "chan"))
+async def lead_card_channel(
+    cb: CallbackQuery,
+    callback_data: LeadCardCb,
+    db: Database,
+    config: Config,
+    notifier: Notifier,
+) -> None:
+    """Канал связи с клиентом: телефон, Telegram, WhatsApp, MAX."""
+    if not await _lead_card_allowed(cb, db, config):
+        return
+    u = cb.from_user
+    if not u:
+        return
+    try:
+        lead = await db.get_lead(callback_data.lead_id)
+    except KeyError:
+        await cb.answer("Лид не найден.", show_alert=True)
+        return
+
+    note = _parse_site_note(lead.get("last_note"))
+    raw_phone = note.get("phone") or lead.get("phone") or ""
+    digits = _phone_digits(raw_phone)
+    if not digits:
+        await cb.answer("В заявке нет телефона.", show_alert=True)
+        return
+
+    pretty = _fmt_phone(raw_phone)
+    target = callback_data.target
+
+    if target == "phone":
+        name = _lead_name(lead, note, _is_avito(lead)) or "Клиент"
+        try:
+            await notifier.bot.send_contact(
+                chat_id=u.id,
+                phone_number=f"+{digits}",
+                first_name=name[:60],
+            )
+        except Exception:
+            log.exception("Failed to send lead contact to %s", u.id)
+            await cb.answer(f"Телефон: {pretty}", show_alert=True)
+            return
+        await cb.answer("Контакт отправлен — нажмите на него и выберите «Позвонить».")
+        return
+
+    if target in ("tg", "wa"):
+        label = "Telegram" if target == "tg" else "WhatsApp"
+        url = f"https://t.me/+{digits}" if target == "tg" else f"https://wa.me/{digits}"
+        b = InlineKeyboardBuilder()
+        b.button(text=f"Открыть {label}", url=url)
+        b.adjust(1)
+        await notifier.safe_send(
+            u.id,
+            f"{label}: <code>{pretty}</code>",
+            reply_markup=b.as_markup(),
+        )
+        await cb.answer()
+        return
+
+    # MAX: публичной ссылки «позвонить по номеру» нет — отдаём номер для копирования.
+    b = InlineKeyboardBuilder()
+    b.button(text="Открыть MAX", url="https://max.ru")
+    b.adjust(1)
+    await notifier.safe_send(
+        u.id,
+        f"MAX: <code>{pretty}</code>\n"
+        "Прямой ссылки по номеру у MAX нет: скопируйте номер и найдите клиента в MAX.",
+        reply_markup=b.as_markup(),
+    )
+    await cb.answer()
+
+
+@router.callback_query(LeadCardCb.filter(F.action == "assign"))
+async def lead_card_assign(
+    cb: CallbackQuery,
+    callback_data: LeadCardCb,
+    db: Database,
+    config: Config,
+    notifier: Notifier,
+    integrations: IntegrationHub,
+) -> None:
+    """«Лид на расчет»: ГД/РП берут себе, менеджерам уходит задача с карточкой."""
+    if not await _lead_card_allowed(cb, db, config):
+        return
+    u = cb.from_user
+    if not u:
+        return
+
+    target = callback_data.target
+    role = CALL_TARGETS.get(target)
+    task_type = CALL_TASK_TYPES.get(target)
+    if not role or not task_type:
+        await cb.answer()
+        return
+
+    try:
+        lead = await db.get_lead(callback_data.lead_id)
+    except KeyError:
+        await cb.answer("Лид не найден.", show_alert=True)
+        return
+
+    if lead.get("claimed_by"):
+        owner = await db.get_user_optional(int(lead["claimed_by"]))
+        await cb.answer(f"Лид уже в работе: {_user_label(owner)}", show_alert=True)
+        return
+
+    users = [x for x in await db.find_users_by_role(role, limit=10) if x.is_active]
+    if not users:
+        await cb.answer(f"Нет активного сотрудника: {CALL_TARGET_LABELS[target]}.", show_alert=True)
+        return
+    assignee = next((x for x in users if x.telegram_id == u.id), users[0])
+
+    items = dict(_lead_card_items(lead))
+    where = "Авито" if _is_avito(lead) else "сайта"
+    description = (
+        f"Лид с {where}: {items.get('Имя', '—')}, {items.get('Телефон', '—')}"
+    )
+    due = utcnow() + timedelta(hours=4)
+    task = await db.create_task(
+        project_id=None,
+        type_=task_type,
+        status=TaskStatus.OPEN,
+        created_by=u.id,
+        assigned_to=assignee.telegram_id,
+        due_at_iso=to_iso(due),
+        payload={
+            "name": items.get("Имя", ""),
+            "phone": items.get("Телефон", ""),
+            "address": items.get("Страница", ""),
+            "source": items.get("Источник", "Авито" if _is_avito(lead) else "Сайт"),
+            "description": description,
+            "comment": "",
+            "rp_id": u.id,
+            "rp_username": u.username or "",
+            "assigned_role": str(role),
+        },
+    )
+    await db.assign_lead(callback_data.lead_id, assignee.telegram_id)
+
+    assignee_label = _user_label(assignee)
+    if assignee.telegram_id != u.id:
+        await notifier.safe_send(
+            assignee.telegram_id,
+            f"{_lead_card_text(lead)}\n📥 Передал: {_user_label(await db.get_user_optional(u.id))}",
+            reply_markup=_call_only_kb(callback_data.lead_id),
+        )
+
+    try:
+        await refresh_recipient_keyboard(notifier, db, config, assignee.telegram_id)
+    except Exception:
+        log.warning("Failed to refresh menu for %s", assignee.telegram_id)
+
+    try:
+        await integrations.sync_task(task, project_code="")
+    except Exception:
+        log.exception("Failed to sync lead task %s", task.get("id"))
+
+    if target in ("kv", "kia") and integrations.amocrm:
+        amo_lead_id = lead.get("amo_lead_id")
+        if amo_lead_id:
+            amo_user_id = await _resolve_amo_user_id(db, integrations.amocrm, assignee.telegram_id)
+            if amo_user_id:
+                try:
+                    await integrations.amocrm.update_lead(
+                        int(amo_lead_id),
+                        {"responsible_user_id": amo_user_id},
+                    )
+                except Exception:
+                    log.exception("Failed to assign amoCRM lead %s", amo_lead_id)
+
+    try:
+        if cb.message:
+            await cb.message.edit_text(
+                f"{_lead_card_text(lead)}\n✅ В работе: {assignee_label}",
+                reply_markup=None,
+            )
+    except Exception:
+        log.warning("Failed to edit lead card after assignment (lead %s)", callback_data.lead_id)
+
+    await cb.answer(f"Передано: {assignee_label}")
+    log.info(
+        "Lead %s handed to %s (%s) by %s (@%s)",
+        callback_data.lead_id, assignee.telegram_id, target, u.id, u.username,
+    )
+
