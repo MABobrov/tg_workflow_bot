@@ -18,7 +18,7 @@ from typing import Any
 
 from aiogram import Router, F
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from ..config import Config
@@ -1914,13 +1914,20 @@ async def installer_zp_price_ok(
 
 
 # --- №329 (owner 30.11): «🗓 Мой календарь» — выбор дней монтажа ---
-# Порядок владельца: сначала выбор объекта, затем календарь этого объекта.
-# Календарь — по неделям (шапка Пн-Вс, под ней число месяца), 3 недели.
-# Тап по дню = выбрать, повторный тап = снять (механизм «тап сразу пишет
-# дату» владельцем отклонён). Фиксация — кнопкой «✅ Подтвердить»:
-# БД бота (montazh_days_json) + лист «Органайзер Игорь» (зелёная подсветка).
+# --- №347 (owner 30.11): «🗓 Мой календарь» — ОДИН общий календарь на все объекты.
+# Владелец отклонил прежний порядок «сначала объект → календарь этого объекта»
+# («это должно быть всё в одном календаре»). Объекты пронумерованы (1..N),
+# клетка дня = «3 (2)» — число дня + № объекта в скобках (несколько объектов:
+# «3 (2,5)»). Механика (выбор владельца «тап день → выбор объекта»): тап по
+# дню открывает кнопки объектов №1–№N, тап по № закрепляет день за объектом,
+# повторный тап по дню с этим № — снимает. Фиксация — кнопкой «✅ Подтвердить»:
+# БД бота (montazh_days_json по каждому объекту) + лист «Органайзер Игорь»
+# (зелёная подсветка + даты текстом). Календарь доступен и ГД/ТД — кнопка
+# «🗓 Календарь монтажей» в карточке «Монтаж» (gd.py, слово владельца 30.11).
 
 _INSTCAL_WEEKS = 3
+_INSTCAL_MAX_OBJECTS = 10
+_INSTCAL_ROLES = (Role.INSTALLER, Role.GD, Role.TD)
 
 
 async def _instcal_active_objects(db: Database) -> list[dict]:
@@ -1932,14 +1939,6 @@ async def _instcal_active_objects(db: Database) -> list[dict]:
     ]
 
 
-def _instcal_obj_btn(inv: dict) -> str:
-    num = inv.get("invoice_number") or f"#{inv.get('id', '?')}"
-    addr = (inv.get("address") or "").strip()
-    if len(addr) > 16:
-        addr = addr[:16] + "…"
-    return f"🔢 {num} · {addr}" if addr else f"🔢 {num}"
-
-
 def _instcal_days() -> list[date]:
     """3 недели (Пн-Вс), начиная с понедельника текущей недели."""
     today = date.today()
@@ -1947,223 +1946,283 @@ def _instcal_days() -> list[date]:
     return [monday + timedelta(days=k) for k in range(_INSTCAL_WEEKS * 7)]
 
 
-def _instcal_screen(inv: dict, selected: set[str], metal: str, glass: str) -> str:
-    num = inv.get("invoice_number") or f"#{inv.get('id', '?')}"
-    addr = (inv.get("address") or "").strip() or "—"
+def _instcal_cell(d: date, day_map: dict, nums: dict) -> str:
+    ids = day_map.get(d.isoformat()) or []
+    if not ids:
+        return f"{d.day:>2}"
+    return f"{d.day}({','.join(str(nums[str(i)]) for i in ids)})"
+
+
+def _instcal_screen(objs: list[dict], day_map: dict, nums: dict) -> str:
     days = _instcal_days()
-    # Сетка чисел по неделям — шапка день недели, под ним число месяца
     grid = ["Пн Вт Ср Чт Пт Сб Вс"]
     for w in range(_INSTCAL_WEEKS):
         week_days = days[w * 7:(w + 1) * 7]
-        grid.append(" ".join(f"{d.day:>2}" for d in week_days))
-    grid_text = "\n".join(grid)
-    screen = format_card_section(
-        emoji="🗓", title=f"Мой календарь · №{num}",
+        grid.append(" ".join(_instcal_cell(d, day_map, nums) for d in week_days))
+    obj_lines = "\n".join(
+        f"{nums[str(o['id'])]}. {o['invoice_number'] or o['id']}"
+        for o in objs
+    )
+    return format_card_section(
+        emoji="🗓", title="Мой календарь",
         items=[
-            ("📍 Адрес", addr[:36]),
-            ("🔩 Материал", metal or "—"),
-            ("🔷 Стекло", glass or "—"),
-            ("✅ Выбрано дней", str(len(selected))),
+            ("🔨 Объекты", f"{len(objs)} шт."),
+            ("✅ Дней занято", str(len(day_map))),
         ],
-        total="Тап — выбрать/снять день",
+        total="Тап по дню → выбор объекта",
         total_label="Далее",
-    )
-    return (
-        screen
-        + f"\n<pre>{grid_text}</pre>\n"
-        + "Выбранные дни отмечены ✅ на кнопках. Затем — «✅ Подтвердить»."
-    )
+    ) + f"\n<b>Объекты:</b>\n{obj_lines}\n<pre>{chr(10).join(grid)}</pre>"
 
 
-def _instcal_kb(invoice_id: int, selected: set[str]) -> InlineKeyboardBuilder:
+def _instcal_kb(
+    objs: list[dict], day_map: dict, nums: dict, pick: str | None = None,
+) -> InlineKeyboardBuilder:
     b = InlineKeyboardBuilder()
     for d in _instcal_days():
-        mark = "✅" if d.isoformat() in selected else ""
+        ids = day_map.get(d.isoformat()) or []
+        mark = f" ({','.join(str(nums[str(i)]) for i in ids)})" if ids else ""
+        cursor = "📍" if d.isoformat() == pick else ""
         b.button(
-            text=f"{d.day}{mark}",
-            callback_data=f"instcal:day:{invoice_id}:{d.isoformat()}",
+            text=f"{d.day}{mark}{cursor}",
+            callback_data=f"instcal:day:{d.isoformat()}",
         )
-    # 3 недели × 7 дней, шапка = сами ряды дней (кнопки чисел)
     b.adjust(*([7] * _INSTCAL_WEEKS))
-    if selected:
-        b.button(text="✅ Подтвердить", callback_data=f"instcal:confirm:{invoice_id}")
-    b.button(text="⬅️ Назад", callback_data="instcal:back")
+    if pick:
+        # Ряд кнопок объектов под выбранным днём — явно отдельным рядом
+        b.row(*[
+            InlineKeyboardButton(
+                text=f"{'✅' if o['id'] in (day_map.get(pick) or []) else '🔵'} №{nums[str(o['id'])]}",
+                callback_data=f"instcal:pick:{o['id']}:{pick}",
+            )
+            for o in objs
+        ])
+    if day_map:
+        b.row(InlineKeyboardButton(
+            text="✅ Подтвердить", callback_data="instcal:confirm"))
+    b.row(InlineKeyboardButton(text="⬅️ Назад", callback_data="instcal:back"))
     return b
+
+
+async def _instcal_open(
+    db: Database, state: FSMContext,
+) -> tuple[list[dict], dict, dict] | None:
+    """Объекты + зафиксированные дни (из БД) → FSM. None — объектов нет."""
+    objs_raw = await _instcal_active_objects(db)
+    if not objs_raw:
+        return None
+    objs = [
+        {"id": o["id"], "invoice_number": (o.get("invoice_number") or "").strip()}
+        for o in objs_raw[:_INSTCAL_MAX_OBJECTS]
+    ]
+    nums = {str(o["id"]): str(k + 1) for k, o in enumerate(objs)}
+    day_map: dict[str, list[int]] = {}
+    for o in objs:
+        for iso in await db.get_montazh_days(o["id"]):
+            day_map.setdefault(iso, []).append(o["id"])
+    await state.update_data(
+        instcal_map={k: list(v) for k, v in day_map.items()},
+        instcal_nums=nums,
+        instcal_objs=objs,
+        instcal_pick=None,
+        instcal_selected=None,
+        instcal_invoice=None,
+    )
+    return objs, day_map, nums
+
+
+def _instcal_state(data: dict) -> tuple[list[dict], dict, dict, str | None]:
+    objs = list(data.get("instcal_objs") or [])
+    day_map = {k: list(v) for k, v in (data.get("instcal_map") or {}).items()}
+    nums = dict(data.get("instcal_nums") or {})
+    pick = data.get("instcal_pick") or None
+    return objs, day_map, nums, pick
+
+
+async def _instcal_render(cb: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    objs, day_map, nums, pick = _instcal_state(data)
+    if not objs or not cb.message:  # type: ignore[union-attr]
+        return
+    try:
+        await cb.message.edit_text(  # type: ignore[union-attr]
+            _instcal_screen(objs, day_map, nums),
+            reply_markup=_instcal_kb(objs, day_map, nums, pick).as_markup(),
+        )
+    except Exception as e:
+        log.warning("instcal: edit_text failed: %s", e)
 
 
 @router.message(F.text == INST_BTN_CALENDAR)
 async def installer_calendar(message: Message, db: Database, state: FSMContext) -> None:
     if not await require_role_message(message, db, roles=[Role.INSTALLER]):
         return
-    await state.update_data(instcal_selected=None, instcal_invoice=None)
-
-    objs = await _instcal_active_objects(db)
-    if not objs:
+    loaded = await _instcal_open(db, state)
+    if not loaded:
         await answer_service(message, "🗓 Нет объектов в работе.", delay_seconds=60)
         return
-    screen = format_card_section(
-        emoji="🗓", title="Мой календарь",
-        items=[("🔨 Объекты в работе", f"{len(objs)} шт.")],
-        total="Выберите объект",
-        total_label="Далее",
+    objs, day_map, nums = loaded
+    await message.answer(
+        _instcal_screen(objs, day_map, nums),
+        reply_markup=_instcal_kb(objs, day_map, nums).as_markup(),
     )
-    b = InlineKeyboardBuilder()
-    for inv in objs[:10]:
-        b.button(text=_instcal_obj_btn(inv), callback_data=f"instcal:obj:{inv['id']}")
-    b.button(text="⬅️ Назад", callback_data="inst_nav:home")
-    b.adjust(2)
-    await message.answer(screen, reply_markup=b.as_markup())
 
 
-@router.callback_query(F.data.startswith("instcal:obj:"))
-async def installer_calendar_object(
-    cb: CallbackQuery, db: Database, state: FSMContext,
-    integrations: IntegrationHub,
-) -> None:
-    if not await require_role_callback(cb, db, roles=[Role.INSTALLER]):
+@router.callback_query(F.data == "instcal:open")
+async def installer_calendar_open(cb: CallbackQuery, db: Database, state: FSMContext) -> None:
+    """Вход в общий календарь монтажей (ГД/ТД — кнопка в карточке «Монтаж»)."""
+    if not await require_role_callback(cb, db, roles=list(_INSTCAL_ROLES)):
         return
     await cb.answer()
-    invoice_id = int(cb.data.split(":")[2])  # type: ignore[union-attr]
-    inv = await db.get_invoice(invoice_id)
-    if not inv or not inv.get("montazh_stage") or inv["montazh_stage"] not in ("in_work", "razmery_ok"):
-        await cb.message.answer("Объект не в работе.")  # type: ignore[union-attr]
+    loaded = await _instcal_open(db, state)
+    if not loaded:
+        if cb.message:  # type: ignore[union-attr]
+            await cb.message.answer("🗓 Нет объектов в работе.")  # type: ignore[union-attr]
         return
-
-    num = inv.get("invoice_number") or ""
-    metal, glass = "", ""
-    try:
-        if integrations and integrations.sheets and num:
-            metal, glass = await integrations.sheets.read_op_material_dates(num)
-    except Exception as e:
-        log.warning("instcal: read_op_material_dates failed: %s", e)
-
-    selected: set[str] = set(await db.get_montazh_days(invoice_id))
-    await state.update_data(instcal_selected=sorted(selected), instcal_invoice=invoice_id)
-    screen = _instcal_screen(inv, selected, metal, glass)
-    kb = _instcal_kb(invoice_id, selected)
+    objs, day_map, nums = loaded
+    screen = _instcal_screen(objs, day_map, nums)
+    kb = _instcal_kb(objs, day_map, nums).as_markup()
     if cb.message:  # type: ignore[union-attr]
         try:
-            await cb.message.edit_text(screen, reply_markup=kb.as_markup())
+            await cb.message.edit_text(screen, reply_markup=kb)  # type: ignore[union-attr]
         except Exception:
-            await cb.message.answer(screen, reply_markup=kb.as_markup())
+            await cb.message.answer(screen, reply_markup=kb)  # type: ignore[union-attr]
 
 
 @router.callback_query(F.data.startswith("instcal:day:"))
-async def installer_calendar_toggle(
+async def installer_calendar_day(
     cb: CallbackQuery, db: Database, state: FSMContext,
 ) -> None:
-    if not await require_role_callback(cb, db, roles=[Role.INSTALLER]):
+    """Тап по дню — открыть/закрыть ряд выбора объектов для этого дня."""
+    if not await require_role_callback(cb, db, roles=list(_INSTCAL_ROLES)):
+        return
+    await cb.answer()
+    iso = cb.data.split(":", 2)[2]  # type: ignore[union-attr]
+    data = await state.get_data()
+    objs, day_map, nums, pick = _instcal_state(data)
+    if not objs:
+        await cb.answer("Календарь устарел — откройте заново.", show_alert=True)
+        return
+    pick = None if pick == iso else iso
+    await state.update_data(instcal_pick=pick)
+    await _instcal_render(cb, state)
+
+
+@router.callback_query(F.data.startswith("instcal:pick:"))
+async def installer_calendar_pick(
+    cb: CallbackQuery, db: Database, state: FSMContext,
+) -> None:
+    """Тап по № объекта — закрепить день за объектом / повторный тап — снять."""
+    if not await require_role_callback(cb, db, roles=list(_INSTCAL_ROLES)):
         return
     await cb.answer()
     parts = cb.data.split(":")  # type: ignore[union-attr]
-    invoice_id, day_iso = int(parts[2]), parts[3]
+    invoice_id, iso = int(parts[2]), parts[3]
     data = await state.get_data()
-    if data.get("instcal_invoice") != invoice_id:
-        await cb.answer("Календарь устарел — откройте объект заново.", show_alert=True)
+    objs, day_map, nums, pick = _instcal_state(data)
+    if not objs or str(invoice_id) not in nums:
+        await cb.answer("Календарь устарел — откройте заново.", show_alert=True)
         return
-    selected = set(data.get("instcal_selected") or [])
-    if day_iso in selected:
-        selected.discard(day_iso)
+    ids = list(day_map.get(iso) or [])
+    if invoice_id in ids:
+        ids = [i for i in ids if i != invoice_id]
     else:
-        selected.add(day_iso)
-    await state.update_data(instcal_selected=sorted(selected))
-    inv = await db.get_invoice(invoice_id)
-    if not inv or not cb.message:  # type: ignore[union-attr]
-        return
-    try:
-        await cb.message.edit_reply_markup(
-            reply_markup=_instcal_kb(invoice_id, selected).as_markup())
-    except Exception as e:
-        log.warning("instcal: edit_reply_markup failed: %s", e)
+        ids = ids + [invoice_id]
+    if ids:
+        day_map[iso] = ids
+    else:
+        day_map.pop(iso, None)
+    await state.update_data(instcal_map=day_map)
+    await _instcal_render(cb, state)
 
 
-@router.callback_query(F.data.startswith("instcal:confirm:"))
+@router.callback_query(F.data == "instcal:confirm")
 async def installer_calendar_confirm(
     cb: CallbackQuery, db: Database, state: FSMContext,
-    config: Config, integrations: IntegrationHub, notifier: Notifier,
+    integrations: IntegrationHub,
 ) -> None:
-    if not await require_role_callback(cb, db, roles=[Role.INSTALLER]):
+    if not await require_role_callback(cb, db, roles=list(_INSTCAL_ROLES)):
         return
     await cb.answer()
-    invoice_id = int(cb.data.split(":")[2])  # type: ignore[union-attr]
     data = await state.get_data()
-    if data.get("instcal_invoice") != invoice_id:
-        await cb.answer("Календарь устарел — откройте объект заново.", show_alert=True)
+    objs, day_map, nums, pick = _instcal_state(data)
+    if not objs:
+        await cb.answer("Календарь устарел — откройте заново.", show_alert=True)
         return
-    selected = sorted(set(data.get("instcal_selected") or []))
-    if not selected:
+    if not day_map:
         await cb.answer("Не выбран ни один день.", show_alert=True)
         return
-    inv = await db.get_invoice(invoice_id)
-    if not inv:
-        await cb.answer("Объект не найден.", show_alert=True)
-        return
 
-    # (а) БД бота — montazh_days_json у счёта
-    await db.set_montazh_days(invoice_id, selected)
+    # (а) БД бота — montazh_days_json по каждому объекту; (б) лист
+    # «Органайзер Игорь» — числа для зелёной подсветки + даты текстом.
+    rows = []
+    any_sheets = False
+    sheets_all_ok = True
+    for o in objs:
+        oid = o["id"]
+        num = o["invoice_number"]
+        days = sorted(iso for iso, ids in day_map.items() if oid in ids)
+        await db.set_montazh_days(oid, days)
+        sheet_ok = False
+        if num and days:
+            any_sheets = True
+            try:
+                dd = [date.fromisoformat(x) for x in days]
+                if integrations and integrations.sheets:
+                    sheet_ok = await integrations.sheets.write_igor_days(
+                        num,
+                        [str(d.day) for d in dd],
+                        [d.strftime("%d.%m.%Y") for d in dd],
+                    )
+            except ValueError:
+                sheet_ok = False
+            except Exception as e:
+                log.warning("instcal: write_igor_days failed: %s", e)
+            sheets_all_ok = sheets_all_ok and sheet_ok
+        days_view = ", ".join(
+            date.fromisoformat(x).strftime("%d.%m") for x in days
+        ) or "—"
+        rows.append(f"  {nums[str(oid)]}. {num or oid} — {days_view}")
 
-    # (б) лист «Органайзер Игорь» — числа для зелёной подсветки + даты текстом
-    num = inv.get("invoice_number") or ""
-    day_dates = []
-    try:
-        day_dates = [date.fromisoformat(d) for d in selected]
-    except ValueError:
-        day_dates = []
-    sheets_ok = False
-    if num and day_dates:
-        try:
-            if integrations and integrations.sheets:
-                sheets_ok = await integrations.sheets.write_igor_days(
-                    num,
-                    [str(d.day) for d in day_dates],
-                    [d.strftime("%d.%m.%Y") for d in day_dates],
-                )
-        except Exception as e:
-            log.warning("instcal: write_igor_days failed: %s", e)
-
-    days_view = ", ".join(d.strftime("%d.%m") for d in day_dates) if day_dates else ", ".join(selected)
+    if any_sheets:
+        organizer = "записан" if sheets_all_ok else "частично"
+    else:
+        organizer = "—"
     screen = format_card_section(
         emoji="✅", title="Дни монтажа зафиксированы",
         items=[
-            ("📄 Счёт", num or f"#{invoice_id}"),
-            ("📍 Адрес", (inv.get("address") or "—")[:36]),
-            ("🗓 Дни", days_view[:44]),
-            ("📊 Органайзер", "записан" if sheets_ok else "не записан"),
+            ("🔨 Объектов", str(len(objs))),
+            ("🗓 Дней занято", str(len(day_map))),
+            ("📊 Органайзер", organizer),
         ],
         total="Лист «Органайзер Игорь» + БД бота",
         total_label="Фиксация",
     )
     if cb.message:  # type: ignore[union-attr]
         try:
-            await cb.message.edit_text(screen)
+            await cb.message.edit_text(  # type: ignore[union-attr]
+                screen + "\n<pre>" + "\n".join(rows) + "</pre>")
         except Exception:
-            await cb.message.answer(screen)
-    await state.update_data(instcal_selected=None, instcal_invoice=None)
+            await cb.message.answer(screen)  # type: ignore[union-attr]
+    await state.update_data(
+        instcal_map=None, instcal_nums=None, instcal_objs=None, instcal_pick=None,
+    )
 
 
 @router.callback_query(F.data == "instcal:back")
 async def installer_calendar_back(cb: CallbackQuery, db: Database, state: FSMContext) -> None:
-    if not await require_role_callback(cb, db, roles=[Role.INSTALLER]):
+    if not await require_role_callback(cb, db, roles=list(_INSTCAL_ROLES)):
         return
     await cb.answer()
-    await state.update_data(instcal_selected=None, instcal_invoice=None)
-    objs = await _instcal_active_objects(db)
-    if not objs or not cb.message:  # type: ignore[union-attr]
+    await state.update_data(
+        instcal_map=None, instcal_nums=None, instcal_objs=None, instcal_pick=None,
+    )
+    if not cb.message:  # type: ignore[union-attr]
         return
     b = InlineKeyboardBuilder()
-    for inv in objs[:10]:
-        b.button(text=_instcal_obj_btn(inv), callback_data=f"instcal:obj:{inv['id']}")
-    b.button(text="⬅️ Назад", callback_data="inst_nav:home")
-    b.adjust(2)
+    b.button(text="🗓 Открыть заново", callback_data="instcal:open")
     try:
-        await cb.message.edit_text(
-            format_card_section(
-                emoji="🗓", title="Мой календарь",
-                items=[("🔨 Объекты в работе", f"{len(objs)} шт.")],
-                total="Выберите объект", total_label="Далее",
-            ),
-            reply_markup=b.as_markup(),
-        )
+        await cb.message.edit_text(  # type: ignore[union-attr]
+            "🗓 Календарь закрыт.", reply_markup=b.as_markup())
     except Exception as e:
         log.warning("instcal back: edit_text failed: %s", e)
 

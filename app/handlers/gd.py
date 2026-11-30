@@ -1131,7 +1131,10 @@ async def gd_chat_montazh(message: Message, state: FSMContext, db: Database) -> 
             rows.append(f"  {icon} {num} — {addr}")
         card += "\n<b>🧱  Счета в монтаже</b>\n<pre>" + "\n".join(rows) + "</pre>"
 
-    await message.answer(card)
+    # --- №347 (owner 30.11): вход в общий календарь монтажей (как у Игоря) ---
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🗓 Календарь монтажей", callback_data="instcal:open")
+    await message.answer(card, reply_markup=kb.as_markup())
     await enter_chat_menu(message, state, channel="montazh")
 
 
