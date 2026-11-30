@@ -132,8 +132,7 @@ def _lead_card_items(lead_data: dict[str, Any]) -> list[tuple[str, str]]:
 
 
 def _lead_card_title(lead_data: dict[str, Any]) -> str:
-    where = "Лид с Авито" if _is_avito(lead_data) else "Лид с Сайта"
-    return f"{where} · не взят > {ESCALATION_MINUTES} минут"
+    return "Лид с Авито" if _is_avito(lead_data) else "Лид с Сайта"
 
 
 def _lead_card_text(
@@ -142,15 +141,21 @@ def _lead_card_text(
     emoji: str = "⚠️",
     title: str | None = None,
 ) -> str:
+    """Карточка лида в эталонном дизайне (assets/card_etalon.png).
+
+    Шапка — только emoji + название; тело — <pre> с выровненными по правому
+    краю значениями; «не взят» — строкой под линией ━ (footer).
+    """
     items = _lead_card_items(lead_data)
-    # Ширина по самой длинной строке, чтобы адрес страницы не обрезался.
-    longest = max(len(f"   {label}: {value}") for label, value in items)
+    longest = max(3 + len(label) + len(value) for label, value in items)
+    footer = ("Не взят", f"> {ESCALATION_MINUTES} минут")
+    width = max(32, min(52, longest + 2))
     return format_card_section(
         emoji=emoji,
         title=title or _lead_card_title(lead_data),
         items=items,
-        compact=True,
-        width=max(32, min(48, longest + 2)),
+        footer=footer,
+        width=width,
     )
 
 
