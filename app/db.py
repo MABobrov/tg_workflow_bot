@@ -828,6 +828,13 @@ class Database:
             # №329 (owner 30.11): дни монтажа, выбранные Игорем в календаре бота —
             # JSON-список ISO-дат ["2026-12-05", ...]; источник для листа «Органайзер Игорь»
             ("invoices", "montazh_days_json", "TEXT"),
+            # №347 (owner 30.11): детектор готовности металл/стекло (мост
+            # «экспортОРГ объекты» I/M) — последнее увиденное состояние и день
+            # последней отправки карточки Игорю (дедуп: раз в сутки, пока дни
+            # монтажа не внесены; «Отложить» = до завтра)
+            ("invoices", "readiness_metal", "TEXT"),
+            ("invoices", "readiness_glass", "TEXT"),
+            ("invoices", "readiness_notified_day", "TEXT"),
             # Метка монт. группы 2 (Наёмники) хранится в переназначенном edo_task_id
             # (уже есть в CREATE TABLE) — отдельный столбец montazh_group не заводим.
             ("users", "zp_init_done", "INTEGER DEFAULT 0"),
@@ -4180,6 +4187,28 @@ class Database:
         await self.conn.execute(
             "UPDATE invoices SET montazh_days_json = ?, updated_at = ? WHERE id = ?",
             (json.dumps(sorted(set(str(d) for d in days_iso)), ensure_ascii=False), now, invoice_id),
+        )
+        await self.conn.commit()
+
+    async def set_readiness_state(
+        self, invoice_id: int, metal: str, glass: str, notified_day: str,
+    ) -> None:
+        """№347: сохранить состояние детектора готовности металл/стекло
+        (последнее увиденное в мосте + день последней отправки карточки)."""
+        now = to_iso(utcnow())
+        await self.conn.execute(
+            "UPDATE invoices SET readiness_metal = ?, readiness_glass = ?, "
+            "readiness_notified_day = ?, updated_at = ? WHERE id = ?",
+            (metal, glass, notified_day, now, invoice_id),
+        )
+        await self.conn.commit()
+
+    async def touch_readiness_notified(self, invoice_id: int, day_iso: str) -> None:
+        """№347: «Отложить» — отметить день последней отправки (до завтра)."""
+        now = to_iso(utcnow())
+        await self.conn.execute(
+            "UPDATE invoices SET readiness_notified_day = ?, updated_at = ? WHERE id = ?",
+            (day_iso, now, invoice_id),
         )
         await self.conn.commit()
 

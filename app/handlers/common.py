@@ -1049,6 +1049,14 @@ async def sync_data_non_gd(
         amocrm=integrations.amocrm,
     )
 
+    # №347 (owner 30.11): детектор готовности металл/стекло — карточка Игорю
+    # «Материалы готовы» при ручной синхронизации любой роли (слово владельца).
+    try:
+        from ..services.instcal_readiness import check_instcal_readiness
+        await check_instcal_readiness(db, notifier, integrations)
+    except Exception as e:
+        log.error("manual_sync: instcal readiness check failed: %s", e)
+
     menu_context = await _menu_context(db, message.from_user.id, active_role or role)
 
     # Менеджеры (КВ / КИА / НПН) — карточка по образцу ГД sync_data_card_v2

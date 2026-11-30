@@ -2263,6 +2263,24 @@ async def installer_calendar_confirm(
     )
 
 
+@router.callback_query(F.data.startswith("instcal_ready:snooze:"))
+async def installer_readiness_snooze(cb: CallbackQuery, db: Database) -> None:
+    """«🕓 Отложить» в карточке «Материалы готовы» — до следующей синхронизации
+    (назавтра), пока дни монтажа не внесены."""
+    if not await require_role_callback(cb, db, roles=[Role.INSTALLER]):
+        return
+    await cb.answer()
+    invoice_id = int(cb.data.split(":")[2])  # type: ignore[union-attr]
+    await db.touch_readiness_notified(invoice_id, date.today().isoformat())
+    if cb.message:  # type: ignore[union-attr]
+        try:
+            await cb.message.edit_text(  # type: ignore[union-attr]
+                "🕓 Отложено. Напомню на следующей синхронизации (завтра в 9:00), "
+                "если дата монтажа не будет внесена.")
+        except Exception as e:
+            log.warning("instcal_ready snooze: edit_text failed: %s", e)
+
+
 @router.callback_query(F.data == "instcal:back")
 async def installer_calendar_back(cb: CallbackQuery, db: Database, state: FSMContext) -> None:
     if not await require_role_callback(cb, db, roles=list(_INSTCAL_ROLES)):

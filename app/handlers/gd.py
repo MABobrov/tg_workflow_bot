@@ -2004,6 +2004,14 @@ async def gd_sync_data(
         except Exception:
             log.exception("gd_sync: Google Sheets sync failed")
 
+    # №347 (owner 30.11): детектор готовности металл/стекло — карточка Игорю
+    # «Материалы готовы» при синхронизации (ручная кнопка ГД; авто — daily_sync).
+    try:
+        from ..services.instcal_readiness import check_instcal_readiness
+        await check_instcal_readiness(db, notifier, integrations)
+    except Exception as e:
+        log.error("gd_sync: instcal readiness check failed: %s", e)
+
     # --- 2-3. Карточка sync_data_v2 ---
     # Логика вынесена в utils.build_gd_sync_card_text, чтобы daily_sync.py
     # мог отправлять идентичную карточку всем admin_ids после 09:00 МСК cron.

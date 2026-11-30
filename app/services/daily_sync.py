@@ -153,6 +153,17 @@ async def _run_sync(
         except Exception as e:
             log.error("daily_sync: advances journal sync failed: %s", e)
 
+        # №347 (owner 30.11): детектор готовности металл/стекло (мост
+        # «экспортОРГ объекты») — карточка Игорю «Материалы готовы» с кнопками
+        # «🕓 Отложить» / «🗓 Внести дату монтажа» (не отдельным кроном —
+        # словом владельца: «сделай так же при синхронизации»).
+        try:
+            from .instcal_readiness import check_instcal_readiness
+            await check_instcal_readiness(db, notifier, integrations)
+            log.info("daily_sync: instcal readiness check done")
+        except Exception as e:
+            log.error("daily_sync: instcal readiness check failed: %s", e)
+
     # --- 2. Refresh keyboards for ALL active users ---
     all_users = await db.list_users(limit=10000)
     refreshed = 0

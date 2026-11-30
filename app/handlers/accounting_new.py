@@ -33,6 +33,7 @@ from ..keyboards import (
 from ..services.assignment import resolve_default_assignee
 from ..services.menu_scope import resolve_active_menu_role, resolve_menu_scope
 from ..services.notifier import Notifier
+from ..services.integration_hub import IntegrationHub
 from ..states import (
     AccAttachDocSG,
     AccDocCommentSG,
@@ -162,11 +163,22 @@ async def acc_inbox_tasks(message: Message, db: Database) -> None:
 # =====================================================================
 
 @router.message(F.text == ACC_BTN_SYNC)
-async def acc_sync_data(message: Message, db: Database, config: Config) -> None:
+async def acc_sync_data(
+    message: Message, db: Database, config: Config,
+    integrations: IntegrationHub, notifier: Notifier,
+) -> None:
     """Синхронизация данных для бухгалтерии — обновить меню + показать сводку."""
     if not await require_role_message(message, db, roles=[Role.ACCOUNTING]):
         return
     user_id = message.from_user.id  # type: ignore[union-attr]
+
+    # №347 (owner 30.11): детектор готовности металл/стекло — карточка Игорю
+    # «Материалы готовы» при нажатии «Синхронизация» любой роли (слово владельца).
+    try:
+        from ..services.instcal_readiness import check_instcal_readiness
+        await check_instcal_readiness(db, notifier, integrations)
+    except Exception as e:
+        log.error("acc_sync: instcal readiness check failed: %s", e)
 
     # Стартовая карточка бухгалтерии (эталон) — единый вид с /start и /menu.
     # Read-only витрина; «Синхронизация» = обновить меню + показать сводку. user 2026-06-14.
