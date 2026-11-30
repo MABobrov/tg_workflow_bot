@@ -534,7 +534,8 @@ async def _export_org_objects(
             glass_sum or "",
             glass_date,
             str(invoice.get("glass_order_status") or ""),
-            "",  # Готовность стекло — формула владельца
+            # Готовность стекло (owner 01.12): дата оплаты + 4 рабочих дня — как K
+            _add_business_days(glass_date, 4),
             _fmt_date(invoice.get("montazh_assigned_at")),
             installer_label,
             float(invoice.get("estimated_loaders") or 0) or "",
