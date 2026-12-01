@@ -2106,7 +2106,6 @@ def _instcal_kb(
     b = InlineKeyboardBuilder()
     works = works or {}
     metal, glass = metal or set(), glass or set()
-    today = date.today()
     days = _instcal_days()
     # Шапка столбцов — дни недели (owner 01.12)
     b.row(*[
@@ -2118,10 +2117,8 @@ def _instcal_kb(
         for k in range(7):
             cur = days[start + k]
             iso = cur.isoformat()
-            if cur < today:  # прошедший день — пустая клетка
-                row.append(InlineKeyboardButton(
-                    text="·", callback_data="instcal:noop"))
-                continue
+            # Прошедшие дни не гаснут (owner 02.12): вчерашний день остаётся
+            # обычной клеткой, чтобы монтаж можно было отметить задним числом.
             label, style = _instcal_day_label(
                 iso, day_map, nums, metal, glass, set(works))
             cursor = "📍" if iso == pick else ""

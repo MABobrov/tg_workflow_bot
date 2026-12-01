@@ -142,7 +142,27 @@ def test_kb_week_header_and_day_buttons():
     assert styles[f"{(today + timedelta(days=1)).day:02d} ❌"] == "danger"
     assert styles[f"{(today + timedelta(days=2)).day:02d} 🔩"] == "primary"
     assert styles[f"{(today + timedelta(days=3)).day:02d} №1"] == "success"
-    # прошедшие дни — пустые клетки-заглушки
-    assert "·" in styles
+    # прошедшие дни не гаснут — ни одной клетки-заглушки (owner 02.12)
+    assert all(btn.text != "·" for row in day_rows for btn in row)
     # ряд работ появляется только при pick
     assert not any("Работы" in btn.text for row in rows for btn in row)
+
+
+def test_kb_past_days_keep_delivery_marks():
+    days = _instcal_days()
+    first_iso = days[0].isoformat()
+    b = _instcal_kb(
+        objs=[{"id": 7, "invoice_number": "261027-1НПН", "address": "",
+               "readiness_metal": "", "readiness_glass": ""}],
+        day_map={},
+        nums={"7": "1"},
+        pick=None,
+        works={},
+        metal={first_iso},
+        glass=set(),
+    )
+    cells = [btn for row in b.as_markup().inline_keyboard[1:] for btn in row]
+    assert all(btn.text != "·" for btn in cells)
+    first = next(
+        btn for btn in cells if btn.text.endswith(f"{days[0].day:02d} 🔩"))
+    assert first.style == "primary"
