@@ -2132,6 +2132,7 @@ class GoogleSheetsService:
         "Грузчики факт",             # V
         "Логистика факт",            # W
         "Статус (авто)",             # X
+        "Стадия монтажа",            # Y — montazh_stage (№409: график исключает «Счёт ОК»)
     ]
 
     async def upsert_org_export(self, rows: list[list[Any]]) -> int:
@@ -4562,12 +4563,16 @@ class GoogleSheetsService:
         return 4 + idx * self.IGOR_SEC_H
 
     def _igor_filter_col(self, col: str, idx: int) -> str:
-        # INDEX FILTER по активным объектам @Bykanov из моста «экспортОРГ объекты»
+        # INDEX FILTER по активным объектам @Bykanov из моста «экспортОРГ объекты».
+        # №409 (owner 01.12): стадия монтажа (Y) invoice_ok/invoice_end —
+        # «Счёт ОК» у монтажника — объект уходит из графика монтажей.
         return (
             "=IFERROR(INDEX(FILTER('экспортОРГ объекты'!$" + col + "$2:$" + col + "$200;"
             "'экспортОРГ объекты'!$Q$2:$Q$200=\"@Bykanov\";"
             "'экспортОРГ объекты'!$F$2:$F$200<>\"ended\";"
-            "'экспортОРГ объекты'!$F$2:$F$200<>\"new\");" + str(idx + 1) + ");\"\")"
+            "'экспортОРГ объекты'!$F$2:$F$200<>\"new\";"
+            "'экспортОРГ объекты'!$Y$2:$Y$200<>\"invoice_ok\";"
+            "'экспортОРГ объекты'!$Y$2:$Y$200<>\"invoice_end\");" + str(idx + 1) + ");\"\")"
         )
 
     def _igor_addr_formula(self, idx: int) -> str:
@@ -4576,7 +4581,9 @@ class GoogleSheetsService:
             "=IFERROR(LET(a;INDEX(FILTER('экспортОРГ объекты'!$C$2:$C$200;"
             "'экспортОРГ объекты'!$Q$2:$Q$200=\"@Bykanov\";"
             "'экспортОРГ объекты'!$F$2:$F$200<>\"ended\";"
-            "'экспортОРГ объекты'!$F$2:$F$200<>\"new\");" + str(idx + 1) + ");"
+            "'экспортОРГ объекты'!$F$2:$F$200<>\"new\";"
+            "'экспортОРГ объекты'!$Y$2:$Y$200<>\"invoice_ok\";"
+            "'экспортОРГ объекты'!$Y$2:$Y$200<>\"invoice_end\");" + str(idx + 1) + ");"
             "IF(a=\"\";\"\";IF(OR(REGEXMATCH(a;\"[Гг]\\.\\s*[Мм]оскв\");REGEXMATCH(a;\"^[Мм]оскв\"));"
             "IFERROR(REGEXEXTRACT(a;\"(?:[Гг]\\.\\s*)?[Мм]оскв[ауя][,\\s]+(.+)$\");a);"
             "IFERROR(REGEXEXTRACT(a;\"(?:г|д|п)\\.\\s*([^,]+)\");a))));\"\")"
@@ -4780,6 +4787,32 @@ class GoogleSheetsService:
         return await asyncio.to_thread(
             self.write_igor_days_sync, invoice_number, day_numbers, day_texts,
         )
+
+    IGOR_MANUAL_HDR_ROW = 86  # блок «📝 Ручные работы» под секциями (последняя = 83)
+
+    def write_igor_manual_works_sync(self, works: list[tuple[str, str]]) -> bool:
+        """№409 (owner 01.12): блок «📝 Ручные работы» на листе «Органайзер Игорь»
+        (строка 86, под секциями объектов): A — заголовок, B — «дата · комментарий»
+        через «; ». Полная перезапись блока при каждом изменении."""
+        if not self.cfg.enabled:
+            return False
+        gc = self._get_client()
+        sp = gc.open_by_key(self.cfg.spreadsheet_id)
+        ws = sp.worksheet(self.IGOR_ORG_SHEET)
+        r = self.IGOR_MANUAL_HDR_ROW
+        ws.update(values=[["📝 Ручные работы", ""]], range_name=f"A{r}:B{r}")
+        items = "; ".join(
+            f"{d} · {c}" for d, c in works
+        )
+        ws.update_cell(r + 1, 1, items)
+        back = ws.cell(r + 1, 1).value or ""
+        log.info("Igor manual works written: %d -> %s", len(works), str(back)[:60])
+        return True
+
+    async def write_igor_manual_works(self, works: list[tuple[str, str]]) -> bool:
+        if not self.cfg.enabled:
+            return False
+        return await asyncio.to_thread(self.write_igor_manual_works_sync, works)
 
     def read_op_material_dates_sync(self, invoice_number: str) -> tuple[str, str]:
         """Даты оплаты металл (I) и стекло (M) счёта из моста «экспортОРГ объекты»."""

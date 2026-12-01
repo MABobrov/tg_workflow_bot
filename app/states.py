@@ -355,6 +355,13 @@ class InstallerRazmerySG(StatesGroup):
     result_attachments = State()   # вложения к ОК/Ошибке
 
 
+class InstCalWorksSG(StatesGroup):
+    """№409 (owner 01.12): ручные работы в календаре монтажей — день,
+    назначенный вручную (не по объекту): комментарий + вложения."""
+    comment = State()      # ввод комментария (что за работы)
+    attachments = State()  # фото/файлы, «✅ Готово» / «⏭ Без вложений»
+
+
 class RpRazmerySG(StatesGroup):
     """РП: форма поставщика для монтажника на проверку."""
     comment = State()              # комментарий к форме

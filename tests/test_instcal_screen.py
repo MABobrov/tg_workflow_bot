@@ -57,19 +57,22 @@ def test_cell_priority_and_blank():
     day_map = {iso: [7]}
     metal = {iso}
     glass = {iso}
-    # ✅ монтаж > 🔩 металл > 🔷 стекло > число; вне окна — ·
-    assert _instcal_cell(today, True, day_map, metal, glass) == "✅"
-    assert _instcal_cell(today, True, {}, metal, glass) == "🔩"
-    assert _instcal_cell(today, True, {}, {}, glass) == "🔷"
-    assert _instcal_cell(today, True, {}, {}, {}) == f"{today.day:>2}"
-    assert _instcal_cell(today, False, day_map, metal, glass) == "·"
+    works = {iso}
+    # ✅ монтаж > ❌ работы > 🔩 металл > 🔷 стекло > число; вне окна — ·
+    assert _instcal_cell(today, True, day_map, metal, glass, works) == "✅"
+    assert _instcal_cell(today, True, {}, metal, glass, works) == "❌"
+    assert _instcal_cell(today, True, {}, metal, glass, {}) == "🔩"
+    assert _instcal_cell(today, True, {}, {}, glass, {}) == "🔷"
+    assert _instcal_cell(today, True, {}, {}, {}, {}) == f"{today.day:>2}"
+    assert _instcal_cell(today, False, day_map, metal, glass, works) == "·"
 
 
-def test_screen_etalon_only_calendar():
+def test_screen_objects_list_and_works_mark():
     today = date.today()
     iso_montazh = (today + timedelta(days=3)).isoformat()
+    iso_works = (today + timedelta(days=2)).isoformat()
     metal = {(today + timedelta(days=1)).isoformat()}
-    glass = {(today + timedelta(days=2)).isoformat()}
+    glass = set()
     screen = _instcal_screen(
         objs=[{"id": 7, "invoice_number": "261027-1НПН", "address": "ул. Тест",
                "readiness_metal": "", "readiness_glass": ""}],
@@ -77,15 +80,42 @@ def test_screen_etalon_only_calendar():
         nums={"7": "1"},
         metal=metal,
         glass=glass,
+        works={iso_works: {"comment": "непредвиденные", "attachments": []}},
     )
     assert screen.startswith("<b>🗓  Мой календарь · ")
     assert "Пн Вт Ср Чт Пт Сб Вс" in screen
-    assert "✅" in screen and "🔩" in screen and "🔷" in screen
+    assert "✅" in screen and "🔩" in screen and "❌" in screen
     assert "━" * 14 in screen
-    assert screen.endswith("<i>🔩 металл · 🔷 стекло · ✅ монтаж</i>")
-    # карточка-экран и список объектов над сеткой убраны (owner 01.12)
-    assert "Объекты:" not in screen
-    assert "Тап по дню" not in screen
-    assert "261027-1НПН" not in screen
+    assert screen.endswith("<i>🔩 металл · 🔷 стекло · ❌ работы · ✅ монтаж</i>")
+    # список объектов над сеткой возвращён (owner 01.12: «как было ранее»)
+    assert "<b>Объекты:</b>" in screen
+    assert "1. 261027-1НПН" in screen
     # сетка в <pre>
     assert "<pre>" in screen and "</pre>" in screen
+
+
+def test_kb_buttons_number_only():
+    """Кнопки дат — только число (день недели в шапке сетки, owner 01.12)."""
+    from app.handlers.installer_new import _instcal_kb
+    today = date.today()
+    iso_works = (today + timedelta(days=1)).isoformat()
+    b = _instcal_kb(
+        objs=[{"id": 7, "invoice_number": "261027-1НПН", "address": "",
+               "readiness_metal": "", "readiness_glass": ""}],
+        day_map={},
+        nums={"7": "1"},
+        pick=None,
+        works={iso_works: {"comment": "x", "attachments": []}},
+    )
+    texts = [
+        btn.text for row in b.as_markup().inline_keyboard for btn in row
+    ]
+    day_buttons = [t for t in texts if t and t[-2:].isdigit()]
+    assert day_buttons, texts
+    for t in day_buttons:
+        # только число (возможно с меткой ✅/❌/📍) — без дня недели
+        for wd in ("пн", "вт", "ср", "чт", "пт", "сб", "вс"):
+            assert wd not in t.lower(), t
+    assert f"❌{today.day + 1:02d}" in texts
+    # ряд работ появляется только при pick
+    assert not any("Работы" in t for t in texts)

@@ -465,6 +465,22 @@ class Database:
             CREATE INDEX IF NOT EXISTS idx_zam_blackout_user
                 ON zamery_blackout_dates(user_id, blackout_date);
 
+            -- №409 (owner 01.12): ручные работы в календаре монтажей — день,
+            -- назначенный вручную (не по объекту), с комментарием и вложениями
+            -- (непредвиденные работы и пр.). Одна запись на дату (replace).
+            CREATE TABLE IF NOT EXISTS montazh_manual_works (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                work_date TEXT NOT NULL,
+                comment TEXT NOT NULL,
+                attachments_json TEXT,
+                created_by INTEGER NOT NULL,
+                created_by_role TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_montazh_manual_date
+                ON montazh_manual_works(work_date);
+
             -- Взаиморасчёты с замерщиком: ручной леджер платежей + нач. долг.
             -- Начисления НЕ дублируем — они берутся из zamery_requests(status='done').
             -- kind: 'opening' (нач. долг, +), 'payment' (оплата, −), 'adjustment' (правка, ±).
@@ -4202,6 +4218,66 @@ class Database:
             (metal, glass, notified_day, now, invoice_id),
         )
         await self.conn.commit()
+
+    # --- №409 (owner 01.12): ручные работы в календаре монтажей ---
+
+    async def list_manual_works(self, date_from_iso: str, date_to_iso: str) -> list[dict]:
+        """Ручные работы в диапазоне дат [{work_date, comment, attachments, ...}]."""
+        cur = await self.conn.execute(
+            "SELECT * FROM montazh_manual_works "
+            "WHERE work_date >= ? AND work_date <= ? ORDER BY work_date",
+            (date_from_iso, date_to_iso),
+        )
+        rows = await cur.fetchall()
+        out: list[dict] = []
+        for r in rows:
+            try:
+                atts = json.loads(r["attachments_json"] or "[]")
+            except (TypeError, ValueError):
+                atts = []
+            out.append({
+                "work_date": r["work_date"],
+                "comment": r["comment"],
+                "attachments": [str(a) for a in atts if isinstance(a, dict)],
+                "created_by": r["created_by"],
+                "created_by_role": r["created_by_role"] or "",
+            })
+        return out
+
+    async def get_manual_work(self, day_iso: str) -> dict | None:
+        """Ручные работы на дату (None — записей нет)."""
+        rows = await self.list_manual_works(day_iso, day_iso)
+        return rows[0] if rows else None
+
+    async def set_manual_work(
+        self, day_iso: str, comment: str, attachments: list[dict],
+        user_id: int, user_role: str = "",
+    ) -> None:
+        """Назначить ручные работы на дату (replace: прежняя запись замещается)."""
+        now = to_iso(utcnow())
+        await self.conn.execute(
+            "INSERT INTO montazh_manual_works "
+            "(work_date, comment, attachments_json, created_by, created_by_role, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(work_date) DO UPDATE SET "
+            "comment = excluded.comment, attachments_json = excluded.attachments_json, "
+            "created_by = excluded.created_by, created_by_role = excluded.created_by_role, "
+            "updated_at = excluded.updated_at",
+            (
+                day_iso, comment,
+                json.dumps(attachments, ensure_ascii=False),
+                user_id, user_role, now, now,
+            ),
+        )
+        await self.conn.commit()
+
+    async def remove_manual_work(self, day_iso: str) -> bool:
+        """Убрать ручные работы с даты. True — запись была и удалена."""
+        cur = await self.conn.execute(
+            "DELETE FROM montazh_manual_works WHERE work_date = ?", (day_iso,),
+        )
+        await self.conn.commit()
+        return bool(cur.rowcount)
 
     async def touch_readiness_notified(self, invoice_id: int, day_iso: str) -> None:
         """№347: «Отложить» — отметить день последней отправки (до завтра)."""

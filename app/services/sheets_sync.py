@@ -545,6 +545,9 @@ async def _export_org_objects(
             float(invoice.get("loaders_fact_op") or 0) or "",
             float(invoice.get("logistics_fact_op") or 0) or "",
             str(invoice.get("status") or ""),
+            # №409 (owner 01.12): стадия монтажа — график монтажей («Органайзер
+            # Игорь») исключает invoice_ok/invoice_end («Счёт ОК» у монтажника)
+            str(invoice.get("montazh_stage") or ""),
         ])
 
     return await sheets.upsert_org_export(rows)
