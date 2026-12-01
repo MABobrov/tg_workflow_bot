@@ -4238,7 +4238,7 @@ class Database:
             out.append({
                 "work_date": r["work_date"],
                 "comment": r["comment"],
-                "attachments": [str(a) for a in atts if isinstance(a, dict)],
+                "attachments": [a for a in atts if isinstance(a, dict)],
                 "created_by": r["created_by"],
                 "created_by_role": r["created_by_role"] or "",
             })
