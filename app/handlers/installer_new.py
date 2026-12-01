@@ -2071,8 +2071,8 @@ def _instcal_kb(
                 mark = "✅" if day_map.get(iso) else ("❌" if iso in works else "")
                 cursor = "📍" if iso == pick else ""
                 row.append(InlineKeyboardButton(
-                    # только число: день недели — в шапке сетки (owner 01.12)
-                    text=f"{cursor}{mark}{cur.day:02d}",
+                    # первый вариант (owner 01.12: «пт 04» — понятный дизайн)
+                    text=f"{cursor}{mark}{_INSTCAL_WD_SHORT[cur.weekday()]} {cur.day:02d}",
                     callback_data=f"instcal:day:{iso}",
                 ))
         if row:

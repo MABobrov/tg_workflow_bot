@@ -96,8 +96,9 @@ def test_screen_objects_list_and_works_mark():
     assert "<pre>" in screen and "</pre>" in screen
 
 
-def test_kb_buttons_number_only():
-    """Кнопки дат — только число (день недели в шапке сетки, owner 01.12)."""
+def test_kb_buttons_first_variant_design():
+    """Кнопки дат — первый вариант (owner 01.12): «пт 04» (день недели + число)
+    с метками ✅/❌/📍."""
     from app.handlers.installer_new import _instcal_kb
     today = date.today()
     iso_works = (today + timedelta(days=1)).isoformat()
@@ -115,9 +116,9 @@ def test_kb_buttons_number_only():
     day_buttons = [t for t in texts if t and t[-2:].isdigit()]
     assert day_buttons, texts
     for t in day_buttons:
-        # только число (возможно с меткой ✅/❌/📍) — без дня недели
-        for wd in ("пн", "вт", "ср", "чт", "пт", "сб", "вс"):
-            assert wd not in t.lower(), t
-    assert f"❌{today.day + 1:02d}" in texts
+        # день недели + число (первый вариант «пт 04»)
+        assert t[-5:-3] in ("пн", "вт", "ср", "чт", "пт", "сб", "вс"), t
+    wd = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")[(today + timedelta(days=1)).weekday()]
+    assert f"❌{wd} {today.day + 1:02d}" in texts
     # ряд работ появляется только при pick
     assert not any("Работы" in t for t in texts)
