@@ -2044,7 +2044,12 @@ def _instcal_screen(
     title = f"🗓  Мой календарь · {_INSTCAL_MONTHS[days[0].month - 1]} {days[0].year}"
     body = "<pre>" + "\n".join(lines) + "</pre>"
     legend = "<i>🔩 металл · 🔷 стекло · ❌ работы · ✅ монтаж</i>"
-    return f"<b>{title}</b>\n<b>Объекты:</b>\n{obj_lines}\n{body}\n{legend}"
+    hint = (
+        "<i>Шпаргалка: тапни день → 🔵 объект → ✅ Подтвердить — монтаж закреплён.\n"
+        "🔩/🔷 — привоз металл/стекло · ❌ — день занят работами (📝 Работы).\n"
+        "Снять: тапни день → 🗑.</i>"
+    )
+    return f"<b>{title}</b>\n<b>Объекты:</b>\n{obj_lines}\n{body}\n{legend}\n{hint}"
 
 
 def _instcal_kb(

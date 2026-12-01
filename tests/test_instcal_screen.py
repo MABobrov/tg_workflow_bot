@@ -86,7 +86,9 @@ def test_screen_objects_list_and_works_mark():
     assert "Пн Вт Ср Чт Пт Сб Вс" in screen
     assert "✅" in screen and "🔩" in screen and "❌" in screen
     assert "━" * 14 in screen
-    assert screen.endswith("<i>🔩 металл · 🔷 стекло · ❌ работы · ✅ монтаж</i>")
+    assert "<i>🔩 металл · 🔷 стекло · ❌ работы · ✅ монтаж</i>" in screen
+    # шпаргалка для всех ролей на первом этапе (owner 01.12)
+    assert "Шпаргалка: тапни день" in screen
     # список объектов над сеткой возвращён (owner 01.12: «как было ранее»)
     assert "<b>Объекты:</b>" in screen
     assert "1. 261027-1НПН" in screen
