@@ -420,7 +420,7 @@ async def _refresh_history_index() -> _HistoryIndex | None:
         else:
             return None
         ws = gc.open_by_key(cfg.history_spreadsheet_id).worksheet(cfg.history_worksheet_title)
-        return ws.get_values("A1:R400")
+        return ws.get_values("A1:BZ400")
 
     try:
         rows = await asyncio.to_thread(_read)
