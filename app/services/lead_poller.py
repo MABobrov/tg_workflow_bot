@@ -7,10 +7,12 @@ import re
 import time
 from datetime import timedelta
 from typing import Any
+from dataclasses import dataclass
 
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from ..callbacks import LeadCardCb
+from ..config import load_config
 from ..db import Database
 from ..enums import Role
 from ..integrations.amocrm import AmoCRMService
@@ -71,6 +73,10 @@ def _parse_site_note(note: str | None) -> dict[str, str]:
 def _is_avito(lead_data: dict[str, Any]) -> bool:
     if (lead_data.get("source") or "").strip() in AVITO_SOURCES:
         return True
+    # 01.12: сделки Авито, созданные ботом Анны, приходят без source/тегов —
+    # распознаём по ID объявления (amo «URL объявления», поле 837671).
+    if str(lead_data.get("avito_item_id") or "").strip():
+        return True
     try:
         tags = json.loads(lead_data.get("tags_json") or "[]")
     except (TypeError, ValueError):
@@ -126,8 +132,16 @@ def _lead_card_items(lead_data: dict[str, Any]) -> list[tuple[str, str]]:
     if phone:
         items.append(("Телефон", phone))
     price = lead_data.get("price")
-    if price:
-        items.append(("Бюджет", f"{int(price):,} ₽".replace(",", " ")))
+    estimate_sum = lead_data.get("estimate_sum")
+    # Слово владельца 01.12: сумма — только из расчёта (калькулятор / расчёт Анны);
+    # у лидов с форм обратной связи суммы нет. Приоритет: расчёт из «Истории чатов»,
+    # затем amo-цена сделки (синхронизируется из расчёта, №417).
+    budget = estimate_sum if estimate_sum else price
+    if budget:
+        items.append(("Бюджет", f"{int(budget):,} ₽".replace(",", " ")))
+    estimate_data = str(lead_data.get("estimate_data") or "").strip()
+    if estimate_data:
+        items.append(("Расчёт", estimate_data))
     return items
 
 
@@ -245,6 +259,141 @@ SOURCE_OPTIONS = {
 }
 
 
+# --- Лист «История чатов» таблицы Анны (слово владельца 01.12) ---
+# Достоверный источник канала (Авито/Сайт), суммы и данных расчёта для карточки
+# лида. Ключи строки: amo-сделка (колонка R) и avito_item_id из «Итога беседы» (J).
+HISTORY_SYNC_INTERVAL = 600  # лист обновляется кроном Анны каждые 10 минут
+_HISTORY_SUM_RE = re.compile(r"ориентировочная сумма:\s*([\d\s\u00a0]+?)\s*₽")
+_HISTORY_AVITO_ITEM_RE = re.compile(r"avito_item_id:\s*(\d+)")
+
+
+@dataclass
+class _HistoryEntry:
+    channel: str
+    estimate_sum: float | None
+    estimate_data: str
+
+
+class _HistoryIndex:
+    """Кэш листа «История чатов»: ключи → данные строки."""
+
+    def __init__(self) -> None:
+        self.by_amo_id: dict[str, _HistoryEntry] = {}
+        self.by_avito_item: dict[str, _HistoryEntry] = {}
+        self.fetched_at = 0.0
+
+
+_history_index: _HistoryIndex | None = None
+
+
+def _parse_history_sum(summary: str) -> float | None:
+    match = _HISTORY_SUM_RE.search(summary or "")
+    if not match:
+        return None
+    digits = re.sub(r"[^\d]", "", match.group(1))
+    return float(digits) if digits else None
+
+
+def _build_history_index(rows: list[list[str]]) -> _HistoryIndex:
+    idx = _HistoryIndex()
+    for row in rows[1:]:  # строка 1 — шапка
+        if len(row) < 10:
+            continue
+        summary = str(row[9] or "")
+        entry = _HistoryEntry(
+            channel=str(row[5] or "").strip(),
+            estimate_sum=_parse_history_sum(summary),
+            estimate_data=str(row[16] or "").strip() if len(row) > 16 else "",
+        )
+        amo_id = str(row[17] or "").strip() if len(row) > 17 else ""
+        if amo_id:
+            idx.by_amo_id[amo_id] = entry
+        match = _HISTORY_AVITO_ITEM_RE.search(summary)
+        if match:
+            idx.by_avito_item.setdefault(match.group(1), entry)
+    idx.fetched_at = time.monotonic()
+    return idx
+
+
+async def _refresh_history_index() -> _HistoryIndex | None:
+    """Перечитать лист «История чатов» (кэш 10 мин). Ошибки не роняют бота."""
+    global _history_index
+    if _history_index and time.monotonic() - _history_index.fetched_at < HISTORY_SYNC_INTERVAL:
+        return _history_index
+    cfg = load_config()
+    if not cfg.history_spreadsheet_id:
+        return _history_index
+
+    def _read() -> list[list[str]] | None:
+        import gspread
+
+        if cfg.google_sa_file:
+            gc = gspread.service_account(filename=cfg.google_sa_file)
+        elif cfg.google_sa_json:
+            from google.oauth2.service_account import Credentials
+
+            from ..integrations.sheets import encode_sa_json
+
+            info = encode_sa_json(cfg.google_sa_json)
+            creds = Credentials.from_service_account_info(
+                info, scopes=["https://www.googleapis.com/auth/spreadsheets"]
+            )
+            gc = gspread.authorize(creds)
+        else:
+            return None
+        ws = gc.open_by_key(cfg.history_spreadsheet_id).worksheet(cfg.history_worksheet_title)
+        return ws.get_values("A1:R400")
+
+    try:
+        rows = await asyncio.to_thread(_read)
+    except Exception:
+        log.exception("Failed to read history sheet «История чатов»")
+        return _history_index
+    if rows is None:
+        return _history_index
+    _history_index = _build_history_index(rows)
+    log.info(
+        "History sheet index refreshed: by_amo_id=%s by_avito_item=%s",
+        len(_history_index.by_amo_id), len(_history_index.by_avito_item),
+    )
+    return _history_index
+
+
+def _match_history_entry(
+    idx: _HistoryIndex | None,
+    lead_row: dict[str, Any],
+) -> _HistoryEntry | None:
+    if not idx:
+        return None
+    amo_id = str(lead_row.get("amo_lead_id") or "")
+    entry = idx.by_amo_id.get(amo_id)
+    if entry:
+        return entry
+    item_id = str(lead_row.get("avito_item_id") or "").strip()
+    return idx.by_avito_item.get(item_id) if item_id else None
+
+
+async def _sync_lead_history(db: Database, notifier: Notifier) -> None:
+    """Сверка лидов с «Историей чатов»: сумма/данные расчёта → карточка.
+
+    Слово владельца 01.12: сумма — только из расчёта (калькулятор или расчёт
+    Анны в Авито-чате); приходит позже создания сделки, поэтому карточка
+    перерендеривается, когда данные появляются в листе.
+    """
+    idx = await _refresh_history_index()
+    if not idx:
+        return
+    for lead_row in await db.list_recent_published_leads(days=10):
+        entry = _match_history_entry(idx, lead_row)
+        if entry is None:
+            continue
+        amo_id = int(lead_row["amo_lead_id"])
+        if await db.update_lead_estimate(amo_id, entry.estimate_sum, entry.estimate_data or None):
+            fresh = await db.get_lead_by_amo_id(amo_id)
+            if fresh:
+                await _update_published_card(db, notifier, fresh)
+
+
 async def _publish_lead(
     db: Database,
     notifier: Notifier,
@@ -253,6 +402,17 @@ async def _publish_lead(
     """Send lead card with the two action buttons to the work chat."""
     if not notifier.workchat_events_enabled:
         return
+
+    # История чатов (01.12): канал/сумма/данные расчёта — сразу, если строка
+    # листа уже есть (тёплый кэш); иначе карточка догонит через _sync_lead_history.
+    idx = await _refresh_history_index()
+    entry = _match_history_entry(idx, lead_row)
+    if entry is not None and await db.update_lead_estimate(
+        int(lead_row["amo_lead_id"]), entry.estimate_sum, entry.estimate_data or None,
+    ):
+        fresh = await db.get_lead_by_amo_id(int(lead_row["amo_lead_id"]))
+        if fresh:
+            lead_row = fresh
 
     text = _lead_card_text(lead_row, emoji="🔔", title="Новый лид")
     kb = _lead_card_kb(int(lead_row["id"]))
@@ -362,6 +522,25 @@ def _extract_tags(lead: dict[str, Any]) -> str | None:
 
 
 AMOCRM_SOURCE_FIELD_ID = 1063391  # custom field "Источник"
+AMOCRM_AVITO_URL_FIELD_ID = 837671  # custom field "URL объявления" (Авито)
+
+
+def _extract_avito_item_id(lead: dict[str, Any]) -> str | None:
+    """ID объявления Авито из amo-поля «URL объявления» (01.12).
+
+    Пример: https://avito.ru/.../peregorodki_dlya_ofisa_ot_proizvoditelya_2837190768
+    → «2837190768». Совпадает с avito_item_id в «Итоге беседы» листа
+    «История чатов» — надёжный ключ Авито-лид ↔ строка листа.
+    """
+    for cf in lead.get("custom_fields_values") or []:
+        if cf.get("field_id") != AMOCRM_AVITO_URL_FIELD_ID:
+            continue
+        for value in cf.get("values") or []:
+            url = str(value.get("value") or "")
+            match = re.search(r"avito\.ru/.*_(\d+)", url)
+            if match:
+                return match.group(1)
+    return None
 
 
 def _extract_source(lead: dict[str, Any]) -> str | None:
@@ -442,6 +621,7 @@ async def _poll_new_leads(
         # extract tags and source
         tags_json = _extract_tags(lead)
         source = _extract_source(lead)
+        avito_item_id = _extract_avito_item_id(lead)
 
         # store in DB
         lead_row = await db.create_lead(
@@ -455,6 +635,7 @@ async def _poll_new_leads(
             contact_name=contact_name,
             tags_json=tags_json,
             source=source,
+            avito_item_id=avito_item_id,
         )
 
         # Sheet «Leads» dirty → throttle loop pushes to Google in ≤60s.
@@ -626,6 +807,9 @@ async def lead_poller_loop(
                 await db.set_setting("lead_poller_last_ts", str(last_ts))
 
             await _check_escalations(db, notifier)
+
+            # --- История чатов (10-мин кэш): сумма/данные расчёта → карточка ---
+            await _sync_lead_history(db, notifier)
 
             # --- Sync lead statuses every STATUS_SYNC_INTERVAL ---
             now_mono = time.monotonic()

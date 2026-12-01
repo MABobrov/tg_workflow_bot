@@ -945,6 +945,11 @@ class Database:
             ("leads", "source", "TEXT"),
             # Последняя заметка ответственного менеджера из amoCRM (Sheet «Примечание»)
             ("leads", "last_note", "TEXT"),
+            # Карточка лида 01.12: Авито-маркер (ID объявления из amo «URL объявления»)
+            # и данные расчёта из листа «История чатов» таблицы Анны (сумма + данные).
+            ("leads", "avito_item_id", "TEXT"),
+            ("leads", "estimate_sum", "REAL"),
+            ("leads", "estimate_data", "TEXT"),
             # Сверка с таблицей РП «Импорт ОП»: источник+менеджер (РП главнее для сматченных)
             ("leads", "rp_source", "TEXT"),
             ("leads", "rp_manager", "TEXT"),
@@ -5255,6 +5260,7 @@ class Database:
         contact_name: str | None = None,
         tags_json: str | None = None,
         source: str | None = None,
+        avito_item_id: str | None = None,
     ) -> dict[str, Any]:
         now = to_iso(utcnow())
         cur = await self.conn.execute(
@@ -5262,11 +5268,11 @@ class Database:
             INSERT INTO leads(amo_lead_id, name, price, pipeline_id, status_id,
                               responsible_user_id, claimed_by, claimed_at, escalated,
                               workchat_message_id, created_at, updated_at,
-                              phone, contact_name, tags_json, source)
-            VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL, ?, ?, ?, ?, ?, ?)
+                              phone, contact_name, tags_json, source, avito_item_id)
+            VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL, ?, ?, ?, ?, ?, ?, ?)
             """,
             (amo_lead_id, name, price, pipeline_id, status_id, responsible_user_id,
-             now, now, phone, contact_name, tags_json, source),
+             now, now, phone, contact_name, tags_json, source, avito_item_id),
         )
         await self.conn.commit()
         return await self.get_lead(cur.lastrowid)
@@ -5348,6 +5354,46 @@ class Database:
         )
         await self.conn.commit()
 
+    async def update_lead_estimate(
+        self, amo_lead_id: int, estimate_sum: float | None, estimate_data: str | None,
+    ) -> bool:
+        """Сумма и данные расчёта из листа «История чатов» (01.12).
+
+        Возвращает True, если значения изменились (карточку надо перерендерить).
+        """
+        now = to_iso(utcnow())
+        cur = await self.conn.execute(
+            "SELECT estimate_sum, estimate_data FROM leads WHERE amo_lead_id = ?",
+            (amo_lead_id,),
+        )
+        row = await cur.fetchone()
+        if not row:
+            return False
+        old_sum = row["estimate_sum"] if "estimate_sum" in row.keys() else None
+        old_data = row["estimate_data"] if "estimate_data" in row.keys() else None
+        if (old_sum or None) == (estimate_sum or None) and (old_data or None) == (estimate_data or None):
+            return False
+        await self.conn.execute(
+            "UPDATE leads SET estimate_sum = ?, estimate_data = ?, updated_at = ? WHERE amo_lead_id = ?",
+            (estimate_sum, estimate_data, now, amo_lead_id),
+        )
+        await self.conn.commit()
+        return True
+
+    async def list_recent_published_leads(self, days: int = 10) -> list[dict[str, Any]]:
+        """Лиды с опубликованной карточкой за последние N дней (сверка с «Историей чатов»)."""
+        since = to_iso(utcnow() - timedelta(days=days))
+        cur = await self.conn.execute(
+            """
+            SELECT * FROM leads
+            WHERE workchat_message_id IS NOT NULL AND created_at >= ?
+            ORDER BY amo_lead_id DESC LIMIT 100
+            """,
+            (since,),
+        )
+        rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
     async def update_lead_note(self, amo_lead_id: int, text: str | None) -> None:
         """Store the responsible manager's latest amoCRM note (Sheet «Примечание»)."""
         now = to_iso(utcnow())
@@ -5402,6 +5448,7 @@ class Database:
         contact_name: str | None = None,
         tags_json: str | None = None,
         source: str | None = None,
+        avito_item_id: str | None = None,
     ) -> dict[str, Any]:
         """INSERT-or-UPDATE keyed by amo_lead_id (UNIQUE).
 
@@ -5416,11 +5463,11 @@ class Database:
                 INSERT INTO leads(amo_lead_id, name, price, pipeline_id, status_id,
                                   responsible_user_id, claimed_by, claimed_at, escalated,
                                   workchat_message_id, created_at, updated_at,
-                                  phone, contact_name, tags_json, source)
-                VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL, ?, ?, ?, ?, ?, ?)
+                                  phone, contact_name, tags_json, source, avito_item_id)
+                VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (amo_lead_id, name, price, pipeline_id, status_id, responsible_user_id,
-                 now, now, phone, contact_name, tags_json, source),
+                 now, now, phone, contact_name, tags_json, source, avito_item_id),
             )
             await self.conn.commit()
             return await self.get_lead(cur.lastrowid)
@@ -5438,11 +5485,12 @@ class Database:
                 contact_name = COALESCE(?, contact_name),
                 tags_json = COALESCE(?, tags_json),
                 source = COALESCE(?, source),
+                avito_item_id = COALESCE(?, avito_item_id),
                 updated_at = ?
             WHERE amo_lead_id = ?
             """,
             (name, price, pipeline_id, status_id, responsible_user_id,
-             phone, contact_name, tags_json, source, now, amo_lead_id),
+             phone, contact_name, tags_json, source, avito_item_id, now, amo_lead_id),
         )
         await self.conn.commit()
         return await self.get_lead_by_amo_id(amo_lead_id) or existing

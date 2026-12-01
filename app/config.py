@@ -129,6 +129,9 @@ class Config:
     gsheet_sales_tab: str
     google_sa_json: Optional[str]  # raw JSON or base64 JSON
     google_sa_file: Optional[str]  # path to json file (alternative)
+    # Лист «История чатов» таблицы Анны (01.12): канал/сумма/данные расчёта лида
+    history_spreadsheet_id: Optional[str]
+    history_worksheet_title: str
 
     # amoCRM / Kommo integration (optional)
     amocrm_enabled: bool
@@ -271,6 +274,10 @@ def load_config() -> Config:
     gsheet_sales_tab = os.getenv("GSHEET_SALES_TAB", "Отдел продаж").strip()
     google_sa_json = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
     google_sa_file = os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE")
+    # Лист «История чатов» таблицы Анны Викторовны (01.12): канал/сумма/данные
+    # расчёта для карточки лида; ключи — amo-сделка (R) и avito_item_id (J).
+    history_spreadsheet_id = os.getenv("HISTORY_SPREADSHEET_ID")
+    history_worksheet_title = (os.getenv("HISTORY_WORKSHEET_TITLE") or "История чатов").strip()
 
     amocrm_enabled = _parse_bool(os.getenv("AMOCRM_ENABLED"), default=False)
     amocrm_base_url = os.getenv("AMOCRM_BASE_URL")
@@ -392,6 +399,8 @@ def load_config() -> Config:
         gsheet_sales_tab=gsheet_sales_tab,
         google_sa_json=google_sa_json,
         google_sa_file=google_sa_file,
+        history_spreadsheet_id=history_spreadsheet_id,
+        history_worksheet_title=history_worksheet_title,
         amocrm_enabled=amocrm_enabled,
         amocrm_base_url=amocrm_base_url,
         amocrm_client_id=amocrm_client_id,

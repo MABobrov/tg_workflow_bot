@@ -34,6 +34,7 @@ from ..services.lead_poller import (
     _extract_tags,
     _publish_lead,
     _update_published_card,
+    _extract_avito_item_id,
     _refresh_lead_note,
 )
 from ..services.notifier import Notifier
@@ -182,6 +183,7 @@ async def _process_event(
 
         tags_json = _extract_tags(full)
         source = _extract_source(full)
+        avito_item_id = _extract_avito_item_id(full)
 
         await db.upsert_lead_by_amo_id(
             amo_lead_id=amo_id,
@@ -196,6 +198,7 @@ async def _process_event(
             contact_name=contact_name,
             tags_json=tags_json,
             source=source,
+            avito_item_id=avito_item_id,
         )
 
         # Mark sheet dirty only if lead is sheet-visible (not in EXCLUDED_STATUS_IDS).
