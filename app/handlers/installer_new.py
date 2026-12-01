@@ -1918,15 +1918,24 @@ async def installer_zp_price_ok(
 # Владелец отклонил прежний порядок «сначала объект → календарь этого объекта»
 # («это должно быть всё в одном календаре»). Объекты пронумерованы (1..N),
 # клетка дня = «3 (2)» — число дня + № объекта в скобках (несколько объектов:
-# «3 (2,5)»). Механика (выбор владельца «тап день → выбор объекта»): тап по
-# дню открывает кнопки объектов №1–№N, тап по № закрепляет день за объектом,
-# повторный тап по дню с этим № — снимает. Фиксация — кнопкой «✅ Подтвердить»:
-# БД бота (montazh_days_json по каждому объекту) + лист «Органайзер Игорь»
-# (зелёная подсветка + даты текстом). Календарь доступен и ГД/ТД — кнопка
-# «🗓 Календарь монтажей» в карточке «Монтаж» (gd.py, слово владельца 30.11).
+# «3 (2,5)»). Механика (выбор владельца «тап день → выбор объекта», 01.12):
+# экран = ТОЛЬКО календарь эталонного вида (карточки объектов над сеткой
+# убраны — всё видно на календаре): клетка дня — 🔩 готовность металл /
+# 🔷 готовность стекло / ✅ день монтажа, иначе число. Готовность = оплата
+# (I/M моста, поле readiness_* в БД) + 4 раб. дня (правило K моста).
+# Тап по дню открывает кнопки объектов №1–№N, тап по № закрепляет день за
+# объектом, повторный тап по дню с этим № — снимает. Фиксация — кнопкой
+# «✅ Подтвердить»: БД бота (montazh_days_json) + лист «Органайзер Игорь».
+# Окно: все дни, 15 дней вперёд (owner 01.12). Календарь доступен и ГД/ТД —
+# кнопка «🗓 Календарь монтажей» в карточке «Монтаж» (gd.py, 30.11).
 
-_INSTCAL_WEEKS = 3
+_INSTCAL_DAYS = 15
 _INSTCAL_MAX_OBJECTS = 10
+_INSTCAL_READY_SHIFT = 4  # готовность = оплата + 4 раб. дня (правило K моста)
+_INSTCAL_INDENT = "   "
+_INSTCAL_WD_SHORT = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
+_INSTCAL_MONTHS = ("Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
+                   "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь")
 # Календарь доступен монтажнику, ГД/ТД (карточка «Монтаж») и РП
 # (кнопка в «Монтажная гр.», слово владельца 30.11)
 _INSTCAL_ROLES = (Role.INSTALLER, Role.GD, Role.TD, Role.RP)
@@ -1945,53 +1954,103 @@ async def _instcal_active_objects(db: Database) -> list[dict]:
 
 
 def _instcal_days() -> list[date]:
-    """3 недели (Пн-Вс), начиная с понедельника текущей недели."""
+    """Окно: все дни, 15 дней вперёд от сегодня (owner 01.12)."""
     today = date.today()
-    monday = today - timedelta(days=today.weekday())
-    return [monday + timedelta(days=k) for k in range(_INSTCAL_WEEKS * 7)]
+    return [today + timedelta(days=k) for k in range(_INSTCAL_DAYS)]
 
 
-def _instcal_cell(d: date, day_map: dict, nums: dict) -> str:
-    ids = day_map.get(d.isoformat()) or []
-    if not ids:
-        return f"{d.day:>2}"
-    return f"{d.day}({','.join(str(nums[str(i)]) for i in ids)})"
+def _instcal_add_workdays(start: date, n: int) -> date:
+    """+ n рабочих дней (правило готовности K моста «экспортОРГ объекты»)."""
+    d, added = start, 0
+    while added < n:
+        d += timedelta(days=1)
+        if d.weekday() < 5:
+            added += 1
+    return d
 
 
-def _instcal_screen(objs: list[dict], day_map: dict, nums: dict) -> str:
+def _instcal_parse_date(s: str) -> date | None:
+    s = (s or "").strip()
+    for fmt in ("%Y-%m-%d", "%d.%m.%Y"):
+        try:
+            return datetime.strptime(s, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _instcal_ready_sets(objs: list[dict]) -> tuple[set[str], set[str]]:
+    """ISO-даты готовности металл/стекло по объектам (оплата + 4 раб. дня)."""
+    metal: set[str] = set()
+    glass: set[str] = set()
+    for o in objs:
+        for key, acc in (("readiness_metal", metal), ("readiness_glass", glass)):
+            d = _instcal_parse_date(o.get(key) or "")
+            if d:
+                acc.add(_instcal_add_workdays(d, _INSTCAL_READY_SHIFT).isoformat())
+    return metal, glass
+
+
+def _instcal_cell(d: date, in_window: bool, day_map: dict, metal: set, glass: set) -> str:
+    """Клетка дня (2 видимые колонки): ✅ монтаж · 🔩 металл · 🔷 стекло · число."""
+    if not in_window:
+        return "·"
+    iso = d.isoformat()
+    if day_map.get(iso):
+        return "✅"
+    if iso in metal:
+        return "🔩"
+    if iso in glass:
+        return "🔷"
+    return f"{d.day:>2}"
+
+
+def _instcal_screen(objs: list[dict], day_map: dict, nums: dict, metal: set, glass: set) -> str:
+    """Экран «🗓 Мой календарь» — только календарь эталонного вида
+    (карточки объектов над сеткой убраны, owner 01.12: всё видно на сетке)."""
     days = _instcal_days()
-    grid = ["Пн Вт Ср Чт Пт Сб Вс"]
-    for w in range(_INSTCAL_WEEKS):
-        week_days = days[w * 7:(w + 1) * 7]
-        grid.append(" ".join(_instcal_cell(d, day_map, nums) for d in week_days))
-    obj_lines = "\n".join(
-        f"{nums[str(o['id'])]}. {o['invoice_number'] or o['id']}"
-        for o in objs
-    )
-    return format_card_section(
-        emoji="🗓", title="Мой календарь",
-        items=[
-            ("🔨 Объекты", f"{len(objs)} шт."),
-            ("✅ Дней занято", str(len(day_map))),
-        ],
-        total="Тап по дню → выбор объекта",
-        total_label="Далее",
-    ) + f"\n<b>Объекты:</b>\n{obj_lines}\n<pre>{chr(10).join(grid)}</pre>"
+    window = {d.isoformat() for d in days}
+    first = days[0] - timedelta(days=days[0].weekday())  # Пн недели старта
+    lines = [_INSTCAL_INDENT + "Пн Вт Ср Чт Пт Сб Вс"]
+    d = first
+    while d <= days[-1]:
+        week = [_instcal_cell(d + timedelta(days=k), (d + timedelta(days=k)).isoformat() in window,
+                              day_map, metal, glass) for k in range(7)]
+        lines.append(_INSTCAL_INDENT + " ".join(week))
+        d += timedelta(days=7)
+    n_m = sum(1 for x in metal if x in window)
+    n_g = sum(1 for x in glass if x in window)
+    n_z = sum(1 for x in day_map if x in window)
+    lines.append(_INSTCAL_INDENT + "━" * 14)
+    lines.append(_INSTCAL_INDENT + f"🔩 {n_m} · 🔷 {n_g} · ✅ {n_z}")
+    title = f"🗓  Мой календарь · {_INSTCAL_MONTHS[days[0].month - 1]} {days[0].year}"
+    body = "<pre>" + "\n".join(lines) + "</pre>"
+    return f"<b>{title}</b>\n{body}\n<i>🔩 металл · 🔷 стекло · ✅ монтаж</i>"
 
 
 def _instcal_kb(
     objs: list[dict], day_map: dict, nums: dict, pick: str | None = None,
 ) -> InlineKeyboardBuilder:
     b = InlineKeyboardBuilder()
-    for d in _instcal_days():
-        ids = day_map.get(d.isoformat()) or []
-        mark = f" ({','.join(str(nums[str(i)]) for i in ids)})" if ids else ""
-        cursor = "📍" if d.isoformat() == pick else ""
-        b.button(
-            text=f"{d.day}{mark}{cursor}",
-            callback_data=f"instcal:day:{d.isoformat()}",
-        )
-    b.adjust(*([7] * _INSTCAL_WEEKS))
+    days = _instcal_days()
+    window = {d.isoformat(): d for d in days}
+    first = days[0] - timedelta(days=days[0].weekday())
+    d = first
+    while d <= days[-1]:
+        row = []
+        for k in range(7):
+            cur = d + timedelta(days=k)
+            iso = cur.isoformat()
+            if iso in window:
+                mark = "✅" if day_map.get(iso) else ""
+                cursor = "📍" if iso == pick else ""
+                row.append(InlineKeyboardButton(
+                    text=f"{cursor}{mark}{_INSTCAL_WD_SHORT[cur.weekday()]} {cur.day:02d}",
+                    callback_data=f"instcal:day:{iso}",
+                ))
+        if row:
+            b.row(*row)
+        d += timedelta(days=7)
     if pick:
         # Ряд кнопок объектов под выбранным днём — явно отдельным рядом
         b.row(*[
@@ -2020,6 +2079,8 @@ async def _instcal_open(
             "id": o["id"],
             "invoice_number": (o.get("invoice_number") or "").strip(),
             "address": (o.get("address") or "").strip(),
+            "readiness_metal": (o.get("readiness_metal") or "").strip(),
+            "readiness_glass": (o.get("readiness_glass") or "").strip(),
         }
         for o in objs_raw[:_INSTCAL_MAX_OBJECTS]
     ]
@@ -2028,6 +2089,7 @@ async def _instcal_open(
     for o in objs:
         for iso in await db.get_montazh_days(o["id"]):
             day_map.setdefault(iso, []).append(o["id"])
+    metal, glass = _instcal_ready_sets(objs)
     await state.update_data(
         instcal_map={k: list(v) for k, v in day_map.items()},
         instcal_nums=nums,
@@ -2035,26 +2097,30 @@ async def _instcal_open(
         instcal_pick=None,
         instcal_selected=None,
         instcal_invoice=None,
+        instcal_metal=sorted(metal),
+        instcal_glass=sorted(glass),
     )
-    return objs, day_map, nums
+    return objs, day_map, nums, metal, glass
 
 
-def _instcal_state(data: dict) -> tuple[list[dict], dict, dict, str | None]:
+def _instcal_state(data: dict) -> tuple[list[dict], dict, dict, str | None, set[str], set[str]]:
     objs = list(data.get("instcal_objs") or [])
     day_map = {k: list(v) for k, v in (data.get("instcal_map") or {}).items()}
     nums = dict(data.get("instcal_nums") or {})
     pick = data.get("instcal_pick") or None
-    return objs, day_map, nums, pick
+    metal = set(data.get("instcal_metal") or [])
+    glass = set(data.get("instcal_glass") or [])
+    return objs, day_map, nums, pick, metal, glass
 
 
 async def _instcal_render(cb: CallbackQuery, state: FSMContext) -> None:
     data = await state.get_data()
-    objs, day_map, nums, pick = _instcal_state(data)
+    objs, day_map, nums, pick, metal, glass = _instcal_state(data)
     if not objs or not cb.message:  # type: ignore[union-attr]
         return
     try:
         await cb.message.edit_text(  # type: ignore[union-attr]
-            _instcal_screen(objs, day_map, nums),
+            _instcal_screen(objs, day_map, nums, metal, glass),
             reply_markup=_instcal_kb(objs, day_map, nums, pick).as_markup(),
         )
     except Exception as e:
@@ -2069,9 +2135,9 @@ async def installer_calendar(message: Message, db: Database, state: FSMContext) 
     if not loaded:
         await answer_service(message, "🗓 Нет объектов в работе.", delay_seconds=60)
         return
-    objs, day_map, nums = loaded
+    objs, day_map, nums, metal, glass = loaded
     await message.answer(
-        _instcal_screen(objs, day_map, nums),
+        _instcal_screen(objs, day_map, nums, metal, glass),
         reply_markup=_instcal_kb(objs, day_map, nums).as_markup(),
     )
 
@@ -2087,8 +2153,8 @@ async def installer_calendar_open(cb: CallbackQuery, db: Database, state: FSMCon
         if cb.message:  # type: ignore[union-attr]
             await cb.message.answer("🗓 Нет объектов в работе.")  # type: ignore[union-attr]
         return
-    objs, day_map, nums = loaded
-    screen = _instcal_screen(objs, day_map, nums)
+    objs, day_map, nums, metal, glass = loaded
+    screen = _instcal_screen(objs, day_map, nums, metal, glass)
     kb = _instcal_kb(objs, day_map, nums).as_markup()
     if cb.message:  # type: ignore[union-attr]
         try:
@@ -2107,7 +2173,7 @@ async def installer_calendar_day(
     await cb.answer()
     iso = cb.data.split(":", 2)[2]  # type: ignore[union-attr]
     data = await state.get_data()
-    objs, day_map, nums, pick = _instcal_state(data)
+    objs, day_map, nums, pick, metal, glass = _instcal_state(data)
     if not objs:
         await cb.answer("Календарь устарел — откройте заново.", show_alert=True)
         return
@@ -2127,7 +2193,7 @@ async def installer_calendar_pick(
     parts = cb.data.split(":")  # type: ignore[union-attr]
     invoice_id, iso = int(parts[2]), parts[3]
     data = await state.get_data()
-    objs, day_map, nums, pick = _instcal_state(data)
+    objs, day_map, nums, pick, metal, glass = _instcal_state(data)
     if not objs or str(invoice_id) not in nums:
         await cb.answer("Календарь устарел — откройте заново.", show_alert=True)
         return
@@ -2198,7 +2264,7 @@ async def installer_calendar_confirm(
         return
     await cb.answer()
     data = await state.get_data()
-    objs, day_map, nums, pick = _instcal_state(data)
+    objs, day_map, nums, pick, metal, glass = _instcal_state(data)
     if not objs:
         await cb.answer("Календарь устарел — откройте заново.", show_alert=True)
         return
