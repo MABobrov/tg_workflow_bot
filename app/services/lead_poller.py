@@ -126,7 +126,7 @@ def _lead_card_items(lead_data: dict[str, Any]) -> list[tuple[str, str]]:
     if phone:
         items.append(("Телефон", phone))
     price = lead_data.get("price")
-    if avito and price:
+    if price:
         items.append(("Бюджет", f"{int(price):,} ₽".replace(",", " ")))
     return items
 
@@ -273,6 +273,39 @@ async def _publish_lead(
                  lead_row["id"], lead_row["amo_lead_id"], msg.message_id)
     except Exception:
         log.exception("Failed to publish lead %s to work chat", lead_row["id"])
+
+
+async def _update_published_card(
+    db: Database,
+    notifier: Notifier,
+    lead_row: dict[str, Any],
+) -> None:
+    """Re-render and edit the already-published work-chat lead card.
+
+    Слово владельца 01.12: карточка должна обновляться, когда приходит заметка
+    и расчёт — заметка с полями (Имя/Телефон/Страница) и цена сделки приходят
+    позже создания сделки, карточка перерендеривается на месте.
+    """
+    if not notifier.workchat_events_enabled or not notifier.work_chat_id:
+        return
+    msg_id = lead_row.get("workchat_message_id")
+    if not msg_id:
+        return
+    try:
+        await notifier.bot.edit_message_text(
+            chat_id=int(notifier.work_chat_id),
+            message_id=int(msg_id),
+            text=_lead_card_text(lead_row, emoji="🔔", title="Новый лид"),
+            reply_markup=_lead_card_kb(int(lead_row["id"])),
+            disable_web_page_preview=True,
+        )
+        log.info("Updated published lead card %s (amo=%s)",
+                 lead_row["id"], lead_row.get("amo_lead_id"))
+    except Exception as e:
+        if "not modified" in str(e).lower():
+            log.debug("Lead card %s unchanged, skip edit", lead_row["id"])
+            return
+        log.exception("Failed to update published lead card %s", lead_row["id"])
 
 
 async def _escalate_lead(
@@ -455,6 +488,7 @@ async def _check_escalations(db: Database, notifier: Notifier) -> None:
 async def _sync_lead_statuses(
     db: Database,
     amocrm: AmoCRMService,
+    notifier: Notifier,
     last_status_sync_ts: int,
 ) -> int:
     """Fetch leads updated since last_status_sync_ts, update status_id in DB.
@@ -510,6 +544,14 @@ async def _sync_lead_statuses(
                 changed = True
                 log.info("Lead %s source updated: %s -> %s", amo_id, local_source, remote_source)
 
+            # Update price if changed (расчёт Анны Викторовны попадает в карточку,
+            # когда amo-цена сделки обновляется — слово владельца 01.12)
+            remote_price = lead.get("price")
+            if remote_price is not None and remote_price != local_lead.get("price"):
+                await db.update_lead_price(amo_id, remote_price)
+                changed = True
+                log.info("Lead %s price updated: %s -> %s", amo_id, local_lead.get("price"), remote_price)
+
             # Refresh responsible manager's note for sheet-visible leads. A note
             # add bumps the lead's updated_at, so it surfaces in this updated_at
             # window — this is the path that keeps «Примечание» fresh post-creation.
@@ -522,6 +564,11 @@ async def _sync_lead_statuses(
 
             if changed:
                 await db.mark_sheet_dirty("leads", True)
+                # Перерендер опубликованной карточки: заметка/статус/источник/цена
+                # приходят позже публикации — карточка обновляется на месте.
+                fresh = await db.get_lead_by_amo_id(amo_id)
+                if fresh:
+                    await _update_published_card(db, notifier, fresh)
 
         if len(leads) < 50:
             break
@@ -583,7 +630,7 @@ async def lead_poller_loop(
             # --- Sync lead statuses every STATUS_SYNC_INTERVAL ---
             now_mono = time.monotonic()
             if now_mono - last_status_check >= STATUS_SYNC_INTERVAL:
-                new_status_ts = await _sync_lead_statuses(db, amocrm, last_status_ts)
+                new_status_ts = await _sync_lead_statuses(db, amocrm, notifier, last_status_ts)
                 if new_status_ts > last_status_ts:
                     last_status_ts = new_status_ts
                     await db.set_setting("lead_status_sync_last_ts", str(last_status_ts))

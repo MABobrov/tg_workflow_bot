@@ -33,6 +33,7 @@ from ..services.lead_poller import (
     _extract_source,
     _extract_tags,
     _publish_lead,
+    _update_published_card,
     _refresh_lead_note,
 )
 from ..services.notifier import Notifier
@@ -206,6 +207,12 @@ async def _process_event(
                 _coerce_int(full.get("responsible_user_id") or item.get("responsible_user_id")),
             )
             await db.mark_sheet_dirty("leads", True)
+            # owner 01.12: карточка обновляется на месте, когда приходит заметка
+            # или меняются поля сделки (update/status события) — заметка с Именем/
+            # Телефоном/Страницей приходит позже публикации.
+            lead_row = await db.get_lead_by_amo_id(amo_id)
+            if lead_row and lead_row.get("workchat_message_id"):
+                await _update_published_card(db, notifier, lead_row)
 
         # webhook-notify-fix: publish lead card to work_chat for new leads in
         # NOTIFY_STATUS_IDS. Idempotent — skip if already published (workchat_message_id set).

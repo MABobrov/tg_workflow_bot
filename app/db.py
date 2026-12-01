@@ -5339,6 +5339,15 @@ class Database:
         )
         await self.conn.commit()
 
+    async def update_lead_price(self, amo_lead_id: int, price: float | None) -> None:
+        """Update the amoCRM deal price (расчёт/бюджет) for an existing lead."""
+        now = to_iso(utcnow())
+        await self.conn.execute(
+            "UPDATE leads SET price = ?, updated_at = ? WHERE amo_lead_id = ?",
+            (price, now, amo_lead_id),
+        )
+        await self.conn.commit()
+
     async def update_lead_note(self, amo_lead_id: int, text: str | None) -> None:
         """Store the responsible manager's latest amoCRM note (Sheet «Примечание»)."""
         now = to_iso(utcnow())
