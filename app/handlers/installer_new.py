@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import html
 import logging
+import re
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -50,6 +51,7 @@ from ..services.integration_hub import IntegrationHub
 from ..services.assignment import resolve_default_assignee
 from ..services.menu_scope import resolve_active_menu_role, resolve_menu_scope
 from ..services.notifier import Notifier
+from ..services.sheets_sync import invoice_export_sort_key
 from ..states import (
     AdvanceDistributeSG,
     AdvanceRequestSG,
@@ -1960,11 +1962,14 @@ _INSTCAL_NOTIFY_ROLES = (Role.INSTALLER, Role.GD, Role.TD, Role.RP)
 
 async def _instcal_active_objects(db: Database) -> list[dict]:
     invoices = await db.list_invoices(limit=200)
-    return [
+    active = [
         i for i in invoices
         if i.get("montazh_stage") in ("in_work", "razmery_ok")
         and not i.get("parent_invoice_id")
     ]
+    # Порядок — как строки моста «экспортОРГ объекты» и листа «Органайзер
+    # Игорь» (owner 02.12: строки не должны переезжать между экраном и листом).
+    return sorted(active, key=invoice_export_sort_key)
 
 
 def _instcal_days() -> list[date]:
@@ -2006,6 +2011,43 @@ def _instcal_ready_sets(objs: list[dict]) -> tuple[set[str], set[str]]:
     return metal, glass
 
 
+_INSTCAL_ADDR_MAX = 26
+
+
+def _instcal_short_address(addr: str) -> str:
+    """Адрес для списка — как в листе «Органайзер Игорь»: Москва → улица,
+    другой город → город. Длинный адрес подрезается, чтобы строка не
+    переносилась на вторую."""
+    s = " ".join((addr or "").split())
+    if not s:
+        return "—"
+    m = re.match(r"^(?:[Гг]\.\s*)?[Мм]оскв[ауя][,\s]+(.+)$", s)
+    if m:
+        s = m.group(1).strip()
+    else:
+        m = re.search(r"(?:г|д|п)\.\s*([^,]+)", s)
+        if m:
+            s = m.group(1).strip()
+    if len(s) > _INSTCAL_ADDR_MAX:
+        cut = s[:_INSTCAL_ADDR_MAX + 1]
+        if " " in cut:
+            cut = cut.rsplit(" ", 1)[0]
+        s = cut.rstrip(" ,.-") + "…"
+    return s
+
+
+def _instcal_obj_icons(o: dict) -> str:
+    """🔩 — по счёту есть сумма за металл, 🔷 — за стекло; пусто — сумм нет."""
+    icons = ""
+    for key, icon in (("cost_metal", "🔩"), ("cost_glass", "🔷")):
+        try:
+            if float(o.get(key) or 0) > 0:
+                icons += icon
+        except (TypeError, ValueError):
+            continue
+    return icons
+
+
 def _instcal_day_label(
     iso: str, day_map: dict, nums: dict, metal: set, glass: set, works: set,
 ) -> tuple[str, str | None]:
@@ -2038,26 +2080,22 @@ def _instcal_screen(
     objs: list[dict], day_map: dict, nums: dict, metal: set, glass: set,
     works: dict[str, dict] | None = None,
 ) -> str:
-    """Экран «🗓 Мой календарь»: список объектов + счётчики. Сама сетка — на
-    кнопках (owner 01.12: обычный календарь, 3 недели, число + объект + материал)."""
+    """Экран «🗓 Мой календарь»: адреса объектов со значками счёта. Сама сетка —
+    на кнопках (owner 01.12: обычный календарь, 3 недели, число + объект + материал).
+    Owner 02.12: без строки перечисления под списком и без ✅/❌ в подсказке."""
     works = works or {}
     days = _instcal_days()
-    today = date.today()
-    window = {d.isoformat() for d in days if d >= today}
-    n_m = sum(1 for x in metal if x in window)
-    n_g = sum(1 for x in glass if x in window)
-    n_z = sum(1 for x in day_map if x in window)
-    n_w = sum(1 for x in works if x in window)
-    obj_lines = "\n".join(
-        f"{nums[str(o['id'])]}. {o['invoice_number'] or o['id']}"
-        for o in objs
-    )
+    lines = []
+    for o in objs:
+        addr = _instcal_short_address(o.get("object_address") or o.get("address") or "")
+        icons = _instcal_obj_icons(o)
+        lines.append(f"{nums[str(o['id'])]}. {addr}" + (f" {icons}" if icons else ""))
+    obj_lines = "\n".join(lines)
     span = f"{days[0].strftime('%d.%m')}–{days[-1].strftime('%d.%m.%Y')}"
     title = f"🗓  Мой календарь · {span}"
-    counts = f"🔩 {n_m} · 🔷 {n_g} · ❌ {n_w} · ✅ {n_z}"
-    legend = "<i>№1 — объект · 🔩 металл · 🔷 стекло · ❌ работы</i>"
-    hint = "<i>Тапни день → № объекта → ✅ Подтвердить.</i>"
-    return f"<b>{title}</b>\n<b>Объекты:</b>\n{obj_lines}\n{counts}\n{legend}\n{hint}"
+    legend = "<i>🔩 металл · 🔷 стекло</i>"
+    hint = "<i>Отметь дни → 💾 Сохранить</i>"
+    return f"<b>{title}</b>\n{obj_lines}\n{legend}\n{hint}"
 
 
 def _instcal_kb(
@@ -2139,6 +2177,9 @@ async def _instcal_open(
             "id": o["id"],
             "invoice_number": (o.get("invoice_number") or "").strip(),
             "address": (o.get("address") or "").strip(),
+            "object_address": (o.get("object_address") or "").strip(),
+            "cost_metal": o.get("cost_metal") or 0,
+            "cost_glass": o.get("cost_glass") or 0,
             "readiness_metal": (o.get("readiness_metal") or "").strip(),
             "readiness_glass": (o.get("readiness_glass") or "").strip(),
         }

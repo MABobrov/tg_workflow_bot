@@ -12,9 +12,11 @@ from app.handlers.installer_new import (
     _instcal_day_label,
     _instcal_days,
     _instcal_kb,
+    _instcal_obj_icons,
     _instcal_parse_date,
     _instcal_ready_sets,
     _instcal_screen,
+    _instcal_short_address,
 )
 
 
@@ -72,11 +74,30 @@ def test_day_label_number_object_material():
     assert _instcal_day_label(iso, {}, {}, set(), set(), {iso}) == ("❌", "danger")
 
 
-def test_screen_objects_and_counts():
+def test_short_address_moscow_street_and_city():
+    # Москва → улица (как формула листа «Органайзер Игорь»)
+    assert _instcal_short_address("г. Москва, ул. Тест, 1") == "ул. Тест, 1"
+    # не Москва → город
+    assert _instcal_short_address("г. Химки, Новокуркинское ш., 1") == "Химки"
+    # деревня/посёлок — по правилу листа берётся «д. …»
+    assert _instcal_short_address("Московская обл., д. Захарово, ул. Заречная") == "Захарово"
+    assert _instcal_short_address("") == "—"
+
+
+def test_obj_icons_by_invoice_sum():
+    assert _instcal_obj_icons({"cost_metal": 260481.9, "cost_glass": 0}) == "🔩"
+    assert _instcal_obj_icons({"cost_metal": 0, "cost_glass": 58065.15}) == "🔷"
+    assert _instcal_obj_icons({"cost_metal": 100, "cost_glass": 50}) == "🔩🔷"
+    assert _instcal_obj_icons({"cost_metal": 0, "cost_glass": 0}) == ""
+
+
+def test_screen_objects_addresses_no_counts():
     today = date.today()
     iso_montazh = (today + timedelta(days=3)).isoformat()
     screen = _instcal_screen(
-        objs=[{"id": 7, "invoice_number": "261027-1НПН", "address": "ул. Тест",
+        objs=[{"id": 7, "invoice_number": "261027-1НПН",
+               "object_address": "г. Москва, ул. Тест, 1",
+               "cost_metal": 100, "cost_glass": 50,
                "readiness_metal": "", "readiness_glass": ""}],
         day_map={iso_montazh: [7]},
         nums={"7": "1"},
@@ -85,10 +106,14 @@ def test_screen_objects_and_counts():
         works={(today + timedelta(days=2)).isoformat(): {"comment": "x", "attachments": []}},
     )
     assert screen.startswith("<b>🗓  Мой календарь · ")
-    assert "<b>Объекты:</b>" in screen
-    assert "1. 261027-1НПН" in screen
-    assert "№1 — объект" in screen
-    assert "🔩 1 · 🔷 0 · ❌ 1 · ✅ 1" in screen
+    assert "1. ул. Тест, 1 🔩🔷" in screen
+    assert "<i>🔩 металл · 🔷 стекло</i>" in screen
+    assert "Сохранить" in screen
+    # строки перечисления и ✅/❌ из подсказки убраны (owner 02.12)
+    assert "🔩 1 ·" not in screen
+    assert "№1 — объект" not in screen
+    assert "✅" not in screen
+    assert "❌" not in screen
     # сетки в тексте больше нет — она на кнопках
     assert "<pre>" not in screen
 
