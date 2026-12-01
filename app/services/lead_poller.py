@@ -294,8 +294,86 @@ def _parse_history_sum(summary: str) -> float | None:
     return float(digits) if digits else None
 
 
+# Разметка листа «История чатов» (слово владельца 01.12, разнос по столбцам):
+# Q «Система», R «amo сделка», дальше блоки «Перегородка N — размеры/дверей/
+# доп. секций/повороты» и опции «Стекло/Тонировка/Этаж/Лифт/RAL».
+_HISTORY_BASE_HEADERS = {
+    "Система": "system",
+    "amo сделка": "amo",
+    "Стекло": "стекло",
+    "Тонировка": "тонировка",
+    "Этаж": "этаж",
+    "Лифт": "лифт",
+    "RAL": "RAL",
+}
+_HISTORY_PARTITION_RE = re.compile(r"Перегородка (\d+) — (.+)")
+
+
+def _history_estimate_data(header: list[str], row: list[str]) -> str:
+    """Собрать «Расчёт» карточки из отдельных столбцов листа (запрет одной ячейки)."""
+    system_idx = amo_idx = None
+    option_cols: list[tuple[str, int]] = []
+    partition_cols: dict[int, dict[str, int]] = {}
+    for index, cell in enumerate(header):
+        text = str(cell or "").strip()
+        if not text:
+            continue
+        mapped = _HISTORY_BASE_HEADERS.get(text)
+        if mapped == "system":
+            system_idx = index
+        elif mapped == "amo":
+            amo_idx = index
+        elif mapped:
+            option_cols.append((mapped, index))
+        else:
+            match = _HISTORY_PARTITION_RE.match(text)
+            if match:
+                partition_cols.setdefault(int(match.group(1)), {})[match.group(2)] = index
+    if system_idx is None:
+        system_idx = 16
+    if amo_idx is None:
+        amo_idx = 17
+
+    def _cell(index: int) -> str:
+        return str(row[index]).strip() if index < len(row) else ""
+
+    parts: list[str] = []
+    system = _cell(system_idx)
+    if system:
+        parts.append(f"система: {system}")
+    for number in sorted(partition_cols):
+        columns = partition_cols[number]
+        sizes = _cell(columns.get("размеры", -1))
+        doors = _cell(columns.get("дверей", -1))
+        extra = _cell(columns.get("доп. секций", -1))
+        turns = _cell(columns.get("повороты", -1))
+        if not any((sizes, doors, extra, turns)):
+            continue
+        piece = f"перегородка {number}: {sizes or '?'}"
+        if doors:
+            piece += f", дверей {doors}"
+        if extra:
+            piece += f", доп. секций {extra}"
+        if turns:
+            piece += f", повороты: {turns}"
+        parts.append(piece)
+    for label, index in option_cols:
+        value = _cell(index)
+        if value:
+            parts.append(f"{label}: {value}")
+    return "; ".join(parts)
+
+
 def _build_history_index(rows: list[list[str]]) -> _HistoryIndex:
     idx = _HistoryIndex()
+    header = [str(c or "") for c in (rows[0] if rows else [])]
+    amo_idx = None
+    for index, cell in enumerate(header):
+        if cell.strip() == "amo сделка":
+            amo_idx = index
+            break
+    if amo_idx is None:
+        amo_idx = 17
     for row in rows[1:]:  # строка 1 — шапка
         if len(row) < 10:
             continue
@@ -303,9 +381,9 @@ def _build_history_index(rows: list[list[str]]) -> _HistoryIndex:
         entry = _HistoryEntry(
             channel=str(row[5] or "").strip(),
             estimate_sum=_parse_history_sum(summary),
-            estimate_data=str(row[16] or "").strip() if len(row) > 16 else "",
+            estimate_data=_history_estimate_data(header, row),
         )
-        amo_id = str(row[17] or "").strip() if len(row) > 17 else ""
+        amo_id = str(row[amo_idx] or "").strip() if len(row) > amo_idx else ""
         if amo_id:
             idx.by_amo_id[amo_id] = entry
         match = _HISTORY_AVITO_ITEM_RE.search(summary)
