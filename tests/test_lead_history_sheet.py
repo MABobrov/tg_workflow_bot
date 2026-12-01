@@ -53,7 +53,11 @@ def test_is_avito_by_item_id_without_source_or_tags() -> None:
 def test_is_avito_still_false_for_site_lead() -> None:
     lead_data = {"source": None, "tags_json": None, "avito_item_id": None}
     assert _is_avito(lead_data) is False
-    assert _lead_card_title(lead_data) == "Лид с Сайта"
+    # Слово владельца 01.12: форма сайта подписывается в шапке, строки «Источник» в теле нет.
+    assert _lead_card_title(lead_data) == "Лид с Сайта — Финальный шаг"
+    lead_calc = {"source": None, "tags_json": None, "avito_item_id": None,
+                 "last_note": "Новая заявка с сайта\nUTM: lead_source=calculator"}
+    assert _lead_card_title(lead_calc) == "Лид с Сайта — Калькулятор"
 
 
 def test_parse_history_sum() -> None:
@@ -194,6 +198,127 @@ def test_list_recent_published_leads(tmp_path) -> None:
         await db.set_lead_workchat_msg(int(published["id"]), 777)
         rows = await db.list_recent_published_leads(days=10)
         assert [int(r["amo_lead_id"]) for r in rows] == [1]
+        await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_is_avito_stub() -> None:
+    from app.services.lead_poller import _is_avito_stub
+    stub = {"name": "Сделка #26248127", "contact_name": "Клиент",
+            "avito_item_id": None, "source": None, "tags_json": None, "last_note": None}
+    assert _is_avito_stub(stub) is True
+    real = {"name": "Перегородки для офиса от производителя", "contact_name": "Федор",
+            "avito_item_id": "2837190768", "source": None, "tags_json": None, "last_note": None}
+    assert _is_avito_stub(real) is False
+    site_seed = {"name": "Сделка #26243293", "contact_name": "Клиент",
+                 "avito_item_id": None, "source": None, "tags_json": None,
+                 "last_note": "Имя: Сергей\nlead_source=calculator"}
+    assert _is_avito_stub(site_seed) is False
+
+
+class _FakeBot:
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+        self.deleted: list[int] = []
+
+    async def send_message(self, chat_id, text, reply_markup=None, disable_web_page_preview=None):
+        from types import SimpleNamespace
+        self.sent.append(text)
+        return SimpleNamespace(message_id=555 + len(self.sent))
+
+    async def delete_message(self, chat_id, message_id):
+        self.deleted.append(int(message_id))
+
+
+def _fake_notifier() -> "SimpleNamespace":
+    import os
+    from types import SimpleNamespace
+    os.environ.setdefault("BOT_TOKEN", "123:TEST")
+    return SimpleNamespace(workchat_events_enabled=True, work_chat_id=100, bot=_FakeBot())
+
+
+async def _set_created_at(db, amo_id: int, iso: str) -> None:
+    await db.conn.execute(
+        "UPDATE leads SET created_at = ? WHERE amo_lead_id = ?", (iso, amo_id),
+    )
+    await db.conn.commit()
+
+
+def test_avito_stub_card_merged_into_real_lead_card(tmp_path) -> None:
+    """Одна карточка на Авито-заявку: болванка «Сделка #N» сливается с настоящим лидом.
+
+    Порядок «болванка опубликована раньше настоящего» — карточка болванки
+    удаляется из чата, болванка помечается слитой.
+    """
+    from app.services.lead_poller import _publish_lead
+
+    async def scenario() -> None:
+        db = await _mk_db(tmp_path)
+        notifier = _fake_notifier()
+        stub = await db.create_lead(
+            amo_lead_id=26248127, name="Сделка #26248127", price=0,
+            pipeline_id=6906910, status_id=58140186, responsible_user_id=0,
+            contact_name="Клиент",
+        )
+        await _set_created_at(db, 26248127, "2026-12-01T14:45:14+00:00")
+
+        # болванка приходит первой — настоящего лида ещё нет, карточка уходит
+        stub_fresh = await db.get_lead_by_amo_id(26248127)
+        await _publish_lead(db, notifier, stub_fresh)
+        assert len(notifier.bot.sent) == 1
+        stub_row = await db.get_lead_by_amo_id(26248127)
+        assert stub_row["workchat_message_id"] is not None
+
+        real = await db.create_lead(
+            amo_lead_id=26248125, name="Перегородки для офиса от производителя",
+            price=0, pipeline_id=6906910, status_id=58140186,
+            responsible_user_id=0, contact_name="Федор", avito_item_id="2837190768",
+        )
+        await _set_created_at(db, 26248125, "2026-12-01T14:45:12+00:00")
+
+        # настоящий лид публикуется → карточка болванки удаляется, остаётся одна
+        real_fresh = await db.get_lead_by_amo_id(26248125)
+        await _publish_lead(db, notifier, real_fresh)
+        assert len(notifier.bot.sent) == 2
+        assert "Лид с Авито" in notifier.bot.sent[1]
+        assert notifier.bot.deleted == [int(stub_row["workchat_message_id"])]
+        merged = await db.get_lead_by_amo_id(26248127)
+        assert merged["avito_stub_merged"] == 1
+        assert merged["workchat_message_id"] is None
+        await db.close()
+
+    asyncio.run(scenario())
+
+
+def test_avito_stub_card_skipped_when_real_lead_known(tmp_path) -> None:
+    """Порядок «настоящий лид уже в базе» — карточка болванки не публикуется вовсе."""
+    from app.services.lead_poller import _publish_lead
+
+    async def scenario() -> None:
+        db = await _mk_db(tmp_path)
+        notifier = _fake_notifier()
+        real = await db.create_lead(
+            amo_lead_id=26248125, name="Перегородки для офиса от производителя",
+            price=0, pipeline_id=6906910, status_id=58140186,
+            responsible_user_id=0, contact_name="Федор", avito_item_id="2837190768",
+        )
+        await _set_created_at(db, 26248125, "2026-12-01T14:45:12+00:00")
+        await _publish_lead(db, notifier, real)
+
+        stub = await db.create_lead(
+            amo_lead_id=26248127, name="Сделка #26248127", price=0,
+            pipeline_id=6906910, status_id=58140186, responsible_user_id=0,
+            contact_name="Клиент",
+        )
+        await _set_created_at(db, 26248127, "2026-12-01T14:45:14+00:00")
+        stub_fresh = await db.get_lead_by_amo_id(26248127)
+        await _publish_lead(db, notifier, stub_fresh)
+
+        assert len(notifier.bot.sent) == 1  # только настоящий лид
+        merged = await db.get_lead_by_amo_id(26248127)
+        assert merged["avito_stub_merged"] == 1
+        assert merged["workchat_message_id"] is None
         await db.close()
 
     asyncio.run(scenario())

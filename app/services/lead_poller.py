@@ -84,6 +84,33 @@ def _is_avito(lead_data: dict[str, Any]) -> bool:
     return any(str(t).strip() in AVITO_SOURCES for t in tags)
 
 
+_AVITO_STUB_NAME_RE = re.compile(r"^Сделка #\d+$")
+
+
+def _is_avito_stub(lead_row: dict[str, Any]) -> bool:
+    """Сделка-«болванка» из параллельного чата amo.ext («Сделка #N»/«Клиент»).
+
+    Рождается рядом с настоящим Авито-лидом от нативной интеграции Avito.
+    У болванки нет ни ID объявления, ни source, ни тегов, ни заметки.
+    """
+    return (
+        bool(_AVITO_STUB_NAME_RE.match((lead_row.get("name") or "").strip()))
+        and not str(lead_row.get("avito_item_id") or "").strip()
+        and not (lead_row.get("source") or "").strip()
+        and not (lead_row.get("tags_json") or "").strip()
+        and not (lead_row.get("last_note") or "").strip()
+    )
+
+
+def _has_real_avito_sibling(rows: list[dict[str, Any]], exclude_amo_id: Any) -> bool:
+    for row in rows:
+        if row.get("amo_lead_id") == exclude_amo_id:
+            continue
+        if str(row.get("avito_item_id") or "").strip():
+            return True
+    return False
+
+
 def _lead_name(lead_data: dict[str, Any], note: dict[str, str], avito: bool) -> str:
     if note.get("name"):
         return note["name"]
@@ -121,9 +148,8 @@ def _lead_card_items(lead_data: dict[str, Any]) -> list[tuple[str, str]]:
         ("Имя", _lead_name(lead_data, note, avito)),
         ("Дата", format_dt_iso(lead_data.get("created_at"), "Europe/Moscow")),
     ]
-    if not avito:
-        form = FORM_LABELS.get(note.get("lead_source") or "", "Финальный шаг")
-        items.append(("Источник", form))
+    # Слово владельца 01.12: строка «Источник» из тела убрана — форма сайта
+    # подписывается в шапке карточки (как «Лид с Авито»).
     for label, field in (("Страница", "page"), ("Ответить", "reply"), ("Город", "city")):
         value = note.get(field)
         if value:
@@ -146,7 +172,11 @@ def _lead_card_items(lead_data: dict[str, Any]) -> list[tuple[str, str]]:
 
 
 def _lead_card_title(lead_data: dict[str, Any]) -> str:
-    return "Лид с Авито" if _is_avito(lead_data) else "Лид с Сайта"
+    if _is_avito(lead_data):
+        return "Лид с Авито"
+    note = _parse_site_note(lead_data.get("last_note"))
+    form = FORM_LABELS.get(note.get("lead_source") or "", "Финальный шаг")
+    return f"Лид с Сайта — {form}"
 
 
 def _lead_card_text(
@@ -472,6 +502,43 @@ async def _sync_lead_history(db: Database, notifier: Notifier) -> None:
                 await _update_published_card(db, notifier, fresh)
 
 
+async def _drop_avito_stub_cards(
+    db: Database,
+    notifier: Notifier,
+    avito_lead_row: dict[str, Any],
+) -> None:
+    """Слово владельца 01.12: одна карточка на Авито-заявку.
+
+    Когда опубликован настоящий Авито-лид, уже отправленные карточки
+    сделок-болванок («Сделка #N» из параллельного чата amo.ext) удаляются
+    из рабочего чата, болванки помечаются слитыми.
+    """
+    if not notifier.workchat_events_enabled or not notifier.work_chat_id:
+        return
+    near = await db.list_leads_created_near(str(avito_lead_row.get("created_at")), minutes=15)
+    for row in near:
+        if row.get("amo_lead_id") == avito_lead_row.get("amo_lead_id"):
+            continue
+        if not _is_avito_stub(row) or row.get("avito_stub_merged"):
+            continue
+        msg_id = row.get("workchat_message_id")
+        if msg_id:
+            try:
+                await notifier.bot.delete_message(
+                    chat_id=int(notifier.work_chat_id),
+                    message_id=int(msg_id),
+                )
+                log.info(
+                    "Deleted Avito stub card amo=%s (msg=%s) merged into amo=%s",
+                    row.get("amo_lead_id"), msg_id, avito_lead_row.get("amo_lead_id"),
+                )
+            except Exception:
+                log.exception(
+                    "Failed to delete Avito stub card amo=%s", row.get("amo_lead_id"),
+                )
+        await db.mark_lead_stub_merged(int(row["amo_lead_id"]))
+
+
 async def _publish_lead(
     db: Database,
     notifier: Notifier,
@@ -480,6 +547,18 @@ async def _publish_lead(
     """Send lead card with the two action buttons to the work chat."""
     if not notifier.workchat_events_enabled:
         return
+
+    # Слово владельца 01.12: объединение в одну карточку — карточка
+    # сделки-болванки («Сделка #N» рядом с настоящим Авито-лидом) не публикуется.
+    if _is_avito_stub(lead_row):
+        near = await db.list_leads_created_near(str(lead_row.get("created_at")), minutes=15)
+        if _has_real_avito_sibling(near, lead_row.get("amo_lead_id")):
+            await db.mark_lead_stub_merged(int(lead_row["amo_lead_id"]))
+            log.info(
+                "Skipped Avito stub card amo=%s — merged with real Avito lead",
+                lead_row.get("amo_lead_id"),
+            )
+            return
 
     # История чатов (01.12): канал/сумма/данные расчёта — сразу, если строка
     # листа уже есть (тёплый кэш); иначе карточка догонит через _sync_lead_history.
@@ -492,7 +571,9 @@ async def _publish_lead(
         if fresh:
             lead_row = fresh
 
-    text = _lead_card_text(lead_row, emoji="🔔", title="Новый лид")
+    # Слово владельца 01.12: шапка карточки несёт источник — «Лид с Авито» /
+    # «Лид с Сайта — форма» (без перекрытия «Новый лид»).
+    text = _lead_card_text(lead_row, emoji="🔔")
     kb = _lead_card_kb(int(lead_row["id"]))
 
     if not notifier.work_chat_id:
@@ -509,6 +590,10 @@ async def _publish_lead(
         await db.set_lead_workchat_msg(int(lead_row["id"]), msg.message_id)
         log.info("Published lead %s (amo=%s) to work chat, msg_id=%s",
                  lead_row["id"], lead_row["amo_lead_id"], msg.message_id)
+        # Одна карточка на Авито-заявку: болванки, опубликованные раньше,
+        # убираем из чата.
+        if str(lead_row.get("avito_item_id") or "").strip():
+            await _drop_avito_stub_cards(db, notifier, lead_row)
     except Exception:
         log.exception("Failed to publish lead %s to work chat", lead_row["id"])
 
@@ -533,7 +618,7 @@ async def _update_published_card(
         await notifier.bot.edit_message_text(
             chat_id=int(notifier.work_chat_id),
             message_id=int(msg_id),
-            text=_lead_card_text(lead_row, emoji="🔔", title="Новый лид"),
+            text=_lead_card_text(lead_row, emoji="🔔"),
             reply_markup=_lead_card_kb(int(lead_row["id"])),
             disable_web_page_preview=True,
         )
@@ -741,6 +826,12 @@ async def _check_escalations(db: Database, notifier: Notifier) -> None:
     cutoff_iso = to_iso(cutoff)
     leads = await db.list_unescalated_leads(cutoff_iso, status_ids=NOTIFY_STATUS_IDS)
     for lead_row in leads:
+        # Болванки Авито-дублей не эскалируются — карточка одна, по настоящему лиду.
+        if _is_avito_stub(lead_row) and not lead_row.get("avito_stub_merged"):
+            near = await db.list_leads_created_near(str(lead_row.get("created_at")), minutes=15)
+            if _has_real_avito_sibling(near, lead_row.get("amo_lead_id")):
+                await db.mark_lead_stub_merged(int(lead_row["amo_lead_id"]))
+                continue
         await _escalate_lead(db, notifier, lead_row)
 
 

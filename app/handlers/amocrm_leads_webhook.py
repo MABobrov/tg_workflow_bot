@@ -222,7 +222,7 @@ async def _process_event(
         if action == "add" and status_id and status_id in NOTIFY_STATUS_IDS:
             try:
                 lead_row = await db.get_lead_by_amo_id(amo_id)
-                if lead_row and not lead_row.get("workchat_message_id"):
+                if lead_row and not lead_row.get("workchat_message_id") and not lead_row.get("avito_stub_merged"):
                     await _publish_lead(db, notifier, lead_row)
             except Exception:
                 log.exception("amoCRM leads webhook: publish_lead failed amo_id=%s", amo_id)

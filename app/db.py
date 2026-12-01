@@ -950,6 +950,10 @@ class Database:
             ("leads", "avito_item_id", "TEXT"),
             ("leads", "estimate_sum", "REAL"),
             ("leads", "estimate_data", "TEXT"),
+            # Авито-дубль 01.12: сделка-«болванка» из параллельного чата amo.ext
+            # («Сделка #N»/«Клиент») рядом с настоящим Авито-лидом — карточка
+            # не публикуется/удаляется, лид помечается слитым с настоящим.
+            ("leads", "avito_stub_merged", "INTEGER DEFAULT 0"),
             # Сверка с таблицей РП «Импорт ОП»: источник+менеджер (РП главнее для сматченных)
             ("leads", "rp_source", "TEXT"),
             ("leads", "rp_manager", "TEXT"),
@@ -5400,6 +5404,34 @@ class Database:
         await self.conn.execute(
             "UPDATE leads SET last_note = ?, updated_at = ? WHERE amo_lead_id = ?",
             (text, now, amo_lead_id),
+        )
+        await self.conn.commit()
+
+    async def list_leads_created_near(
+        self, created_at_iso: str, minutes: int = 15,
+    ) -> list[dict[str, Any]]:
+        """Лиды, созданные в окне ±minutes вокруг created_at_iso (связка Авито-дублей)."""
+        try:
+            dt = datetime.fromisoformat(created_at_iso)
+        except (TypeError, ValueError):
+            return []
+        delta = timedelta(minutes=minutes)
+        after = to_iso(dt - delta)
+        before = to_iso(dt + delta)
+        cur = await self.conn.execute(
+            "SELECT * FROM leads WHERE created_at >= ? AND created_at <= ? LIMIT 50",
+            (after, before),
+        )
+        rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    async def mark_lead_stub_merged(self, amo_lead_id: int) -> None:
+        """Пометить лид слитым с настоящим Авито-лидом (карточка не нужна)."""
+        now = to_iso(utcnow())
+        await self.conn.execute(
+            "UPDATE leads SET avito_stub_merged = 1, workchat_message_id = NULL, "
+            "updated_at = ? WHERE amo_lead_id = ?",
+            (now, amo_lead_id),
         )
         await self.conn.commit()
 
