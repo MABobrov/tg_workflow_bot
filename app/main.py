@@ -487,6 +487,7 @@ async def main() -> None:
         bool(config.sheets_webhook_secret)
         or virtual_manager is not None
         or bool(config.amocrm_leads_webhook_secret)
+        or bool(config.kp_webhook_secret)
     )
     if _webapp_enabled:
         async def _handle_sheets_webhook(request: web.Request) -> web.Response:
@@ -618,6 +619,18 @@ async def main() -> None:
                 "AMOCRM_LEADS_WEBHOOK_SECRET set but amoCRM service inactive — "
                 "leads webhook endpoint NOT registered."
             )
+
+        if config.kp_webhook_secret:
+            from .handlers.kp_webhook import handle_kp_webhook
+            _kp_secret = config.kp_webhook_secret
+            async def _handle_kp_webhook(request: web.Request) -> web.Response:
+                return await handle_kp_webhook(
+                    request,
+                    secret=_kp_secret,
+                    notifier=notifier,
+                )
+            webapp.router.add_post("/webhooks/kp", _handle_kp_webhook)
+            log.info("KP webhook registered at /webhooks/kp")
 
         webhook_runner = web.AppRunner(webapp)
         await webhook_runner.setup()

@@ -157,6 +157,10 @@ class Config:
     # amoCRM Leads webhook (real-time push from amoCRM, replaces 30s polling)
     amocrm_leads_webhook_secret: Optional[str]
 
+    # События бота Анны Викторовны (02.12): «КП отправлено посетителю» → карточка
+    # в рабочем чате. Внутренний вызов с сервера, авторизация — общий секрет.
+    kp_webhook_secret: Optional[str]
+
     # Reminders
     reminders_enabled: bool
     remind_soon_minutes: int
@@ -306,6 +310,8 @@ def load_config() -> Config:
 
     amocrm_leads_webhook_secret = os.getenv("AMOCRM_LEADS_WEBHOOK_SECRET")
 
+    kp_webhook_secret = os.getenv("KP_WEBHOOK_SECRET")
+
     reminders_enabled = _parse_bool(os.getenv("REMINDERS_ENABLED"), default=True)
     remind_soon_minutes = _parse_int(os.getenv("REMIND_SOON_MINUTES", "120")) or 120
     remind_overdue_minutes = _parse_int(os.getenv("REMIND_OVERDUE_MINUTES", "10")) or 10
@@ -412,6 +418,7 @@ def load_config() -> Config:
         sheets_webhook_secret=sheets_webhook_secret,
         sheets_webhook_port=sheets_webhook_port,
         amocrm_leads_webhook_secret=amocrm_leads_webhook_secret,
+        kp_webhook_secret=kp_webhook_secret,
         enable_webhook=enable_webhook,
         webhook_url=webhook_url,
         webhook_secret=webhook_secret,
