@@ -20,6 +20,7 @@ Triggered fields (no command column, just field changes):
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from datetime import timedelta
 from typing import Any
@@ -1028,6 +1029,128 @@ def _format_search_result(inv: dict[str, Any]) -> str:
 
 # --- Data sync (full row import) ---
 
+async def _site_row_notify_gd(
+    *,
+    row_data: dict[str, Any],
+    invoice_id: int,
+    is_new: bool,
+    db: Database,
+    integrations: Any,
+    notifier: Any,
+    config: Any,
+) -> None:
+    """Строка из кабинета сотрудника сайта → задача ГД «Счёт в работу».
+
+    Задача №185 (04.12.2026). Команда в столбце «Команда боту» здесь не годится:
+    сайт пишет строку через API, а такие правки таблица не «будит» (onEdit по ним
+    не срабатывает) — вебхук не приходит. Поэтому триггер — сам импорт строки.
+
+    Повторный ночной импорт второй задачи не заводит: ищем открытую задачу с
+    source='site_invoice_start' по этому счёту.
+    """
+    if not is_new:
+        return
+    if str(row_data.get("traffic_source") or "").strip().lower() != "сайт":
+        return
+    if integrations is None or notifier is None or config is None:
+        return
+
+    inv = await db.get_invoice(int(invoice_id))
+    if not inv:
+        return
+    if inv.get("is_credit") or inv.get("status") != InvoiceStatus.PENDING_PAYMENT:
+        return
+
+    gd_id = await resolve_default_assignee(db, config, Role.GD)
+    if not gd_id:
+        log.warning("site_row: ГД не найден — задача «Счёт в работу» не создана (%s)", inv.get("invoice_number"))
+        return
+
+    linked = await db.search_tasks_by_payload(
+        field="invoice_id",
+        value=str(invoice_id),
+        type_filter=[TaskType.GD_TASK],
+        limit=20,
+    )
+    for t in linked:
+        if t.get("status") not in {TaskStatus.OPEN, TaskStatus.IN_PROGRESS}:
+            continue
+        try:
+            t_payload = json.loads(t.get("payload_json") or "{}")
+        except Exception:
+            t_payload = {}
+        if t_payload.get("source") == "site_invoice_start":
+            return
+
+    rp_id = await resolve_default_assignee(db, config, Role.RP)
+    inv_num = str(inv.get("invoice_number") or "")
+    amount = float(inv.get("amount") or 0)
+
+    task = await db.create_task(
+        project_id=None,
+        type_=TaskType.GD_TASK,
+        status=TaskStatus.OPEN,
+        created_by=rp_id,
+        assigned_to=int(gd_id),
+        due_at_iso=None,
+        payload={
+            "invoice_id": int(invoice_id),
+            "invoice_number": inv_num,
+            "amount": amount,
+            "address": inv.get("object_address") or "",
+            "supplier": "",
+            "manager_role": "site",
+            "manager_id": None,
+            "sender_id": rp_id,
+            "source": "site_invoice_start",
+        },
+    )
+
+    client_source = str(inv.get("client_source") or "own")
+    src_label = "📋 Лид от ГД (75/25)" if client_source == "gd_lead" else "👤 Клиент менеджера (50/50)"
+
+    from aiogram.types import InlineKeyboardButton
+    from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+    kb = InlineKeyboardBuilder()
+    kb.row(InlineKeyboardButton(
+        text="✅ Подтвердить оплату",
+        callback_data=f"invstart_confirm:{invoice_id}",
+    ))
+
+    addr = inv.get("object_address") or "—"
+    client = inv.get("client_name") or "—"
+    gd_text = (
+        f"💼 <b>Счёт в работу: №{inv_num}</b>\n"
+        f"👤 От: Сайт (кабинет сотрудника)\n\n"
+        f"📍 Адрес: {addr}\n"
+        f"💰 Сумма: {amount:,.0f}₽\n"
+        f"💳 Тип: б/н\n"
+        f"🏢 Клиент: {client}\n"
+        f"🔗 Источник: {src_label}"
+    )
+    await notifier.safe_send(int(gd_id), gd_text, reply_markup=kb.as_markup())
+    await refresh_recipient_keyboard(notifier, db, config, int(gd_id))
+
+    if rp_id:
+        rp_text = (
+            f"💼 <b>Счёт в работу: №{inv_num}</b>\n"
+            f"👤 От: Сайт (кабинет сотрудника)\n\n"
+            f"📍 Адрес: {addr}\n"
+            f"💰 Сумма: {amount:,.0f}₽\n"
+            f"💳 Тип: б/н\n"
+            f"🏢 Клиент: {client}\n\n"
+            f"⏳ <b>Статус: ждёт подтверждения ГД</b>"
+        )
+        await notifier.safe_send(int(rp_id), rp_text)
+        await refresh_recipient_keyboard(notifier, db, config, int(rp_id))
+
+    log.info(
+        "site_row: счёт %s из кабинета сайта — задача ГД #%s создана",
+        inv_num, task.get("id"),
+    )
+
+
 async def import_op_row_with_autoclose(
     row_data: dict[str, Any],
     db: Database,
@@ -1103,6 +1226,21 @@ async def import_op_row_with_autoclose(
         }
 
     fact_date = row_data.get("actual_completion_date")
+
+    # Задача №185: новая строка из кабинета сотрудника сайта сразу уходит ГД
+    # задачей «Счёт в работу». Сбой уведомления не должен ронять импорт.
+    try:
+        await _site_row_notify_gd(
+            row_data=row_data,
+            invoice_id=inv_id,
+            is_new=pre is None,
+            db=db,
+            integrations=integrations,
+            notifier=notifier,
+            config=config,
+        )
+    except Exception:
+        log.exception("import_op_row: site-row GD notify failed for %s", inv_num)
 
     if not (
         fact_date

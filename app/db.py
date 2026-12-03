@@ -5987,6 +5987,16 @@ class Database:
                 return InvoiceStatus.ENDED
             return InvoiceStatus.CREDIT
 
+        # Задача №185 (04.12.2026): строка пришла из кабинета сотрудника сайта
+        # («Ист.трафика» = Сайт). Оплату по ней ещё не подтвердил ГД, поэтому
+        # новый счёт встаёт в PENDING_PAYMENT — как у визарда менеджера
+        # («Счёт в работу»). Прежнее поведение давало IN_PROGRESS сразу при
+        # импорте, то есть «в работе» до подтверждения оплаты.
+        if existing is None:
+            traffic = str(data.get("traffic_source") or "").strip().lower()
+            if traffic == "сайт":
+                return InvoiceStatus.PENDING_PAYMENT
+
         # ВАЖНО: автоматически НЕ выставляем status='ended' / 'paid' по
         # одному факту наличия actual_completion_date. По бизнес-семантике:
         #   - «Счёт End» — финальный статус, который менеджер ставит явно

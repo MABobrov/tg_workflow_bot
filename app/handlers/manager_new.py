@@ -1416,7 +1416,10 @@ async def invoice_start_confirm(
             t_payload = json.loads(t.get("payload_json") or "{}")
         except Exception:
             t_payload = {}
-        if t_payload.get("source") != "manager_invoice_start":
+        # site_invoice_start — задача, поднятая строкой из кабинета сайта
+        # (задача №185): ГД подтверждает её той же кнопкой, значит и закрывать
+        # её должен этот же обработчик.
+        if t_payload.get("source") not in {"manager_invoice_start", "site_invoice_start"}:
             continue
         updated = await db.update_task_status(int(t["id"]), TaskStatus.DONE)
         try:
