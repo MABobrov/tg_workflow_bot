@@ -29,7 +29,7 @@ from ..callbacks import (
 )
 from ..config import Config
 from ..db import Database
-from ..enums import Role, TaskStatus, TaskType
+from ..enums import InvoiceStatus, Role, TaskStatus, TaskType
 from ..keyboards import (
     gd_sales_submenu,
     gd_chat_write_to_kb_universal,
@@ -64,6 +64,7 @@ from ..states import (
     GdAdvanceRejectSG,
     GdDepositSG,
     InvoiceSearchSG,
+    InvoiceStartSG,
     OpAddSG,
     RpZpPaySG,
     SalesWriteSG,
@@ -85,6 +86,7 @@ from ..utils import (
     format_zamery_settlement_card,
     format_zamery_settlement_detail_cards,
     get_initiator_label,
+    has_any_role,
     parse_roles,
     private_only_reply_markup,
     maybe_truncated_note,
@@ -94,7 +96,7 @@ from ..utils import (
     task_type_label,
     try_json_loads,
 )
-from .auth import require_role_callback, require_role_message
+from .auth import get_role, require_role_callback, require_role_message
 from .money_guard import money_confirm_guard
 
 log = logging.getLogger(__name__)
@@ -440,18 +442,40 @@ async def gd_invoices(message: Message, db: Database, config: Config) -> None:
 # — full invoice list for GD (same as RP dashboard)
 # ---------------------------------------------------------------------------
 
+async def _is_gd(db: Database, user_id: int) -> bool:
+    """Кнопку «Счёт в работу» (№184) показывает только самому ГД."""
+    return has_any_role(await get_role(db, user_id), {Role.GD})
+
+
+def _gd_invstart_eligible(inv: dict) -> bool:
+    """Счёт можно запустить в работу: ждёт оплаты или кредитный."""
+    return inv.get("status") in (InvoiceStatus.PENDING_PAYMENT, InvoiceStatus.CREDIT)
+
+
 @router.message(F.text.startswith(GD_BTN_INVOICES_WORK))
 async def gd_invoices_work(message: Message, db: Database) -> None:
     """Show full list of invoices in work (same view as RP)."""
     if not await require_role_message(message, db, roles=GD_ACCESS_ROLES):
         return
 
+    can_start = bool(message.from_user) and await _is_gd(db, message.from_user.id)
+
     # include_credit=True (owner 10.08): ГД видит и кредитные счета — скрыты они
     # только от бухгалтерии ([[feedback_credit_filter_accounting_only]]).
     invoices = await db.list_invoices_in_work(limit=50, only_regular=True, include_credit=True)
 
     if not invoices:
-        await answer_service(message, "✅ Нет счетов в работе.", delay_seconds=60)
+        # Без возможности запуска — прежнее поведение (самоудаляемое сообщение).
+        if not can_start:
+            await answer_service(message, "✅ Нет счетов в работе.", delay_seconds=60)
+            return
+        b_empty = InlineKeyboardBuilder()
+        b_empty.button(text="💼 Счёт в работу", callback_data="gd_invstart:list")
+        b_empty.adjust(1)
+        await message.answer(
+            "✅ Нет счетов в работе.",
+            reply_markup=b_empty.as_markup(),
+        )
         return
 
     # Карточка «Осталось закупить» — план − факт по 4 категориям.
@@ -485,6 +509,8 @@ async def gd_invoices_work(message: Message, db: Database) -> None:
         if amt:
             label += f" ({amt})"
         b.button(text=label[:60], callback_data=f"gd_work:view:{inv['id']}")
+    if can_start:
+        b.button(text="💼 Счёт в работу", callback_data="gd_invstart:list")
     b.button(text="🔄 Обновить", callback_data="gd_work:refresh")
     b.button(text="⬅️ Назад", callback_data="nav:home")
     b.adjust(1)
@@ -505,10 +531,19 @@ async def gd_invoices_work_refresh(cb: CallbackQuery, db: Database) -> None:
         return
     await cb.answer("🔄 Обновлено")
 
+    can_start = bool(cb.from_user) and await _is_gd(db, cb.from_user.id)
+
     # include_credit=True — зеркало gd_invoices_work (owner 10.08).
     invoices = await db.list_invoices_in_work(limit=50, only_regular=True, include_credit=True)
     if not invoices:
-        await cb.message.answer("✅ Нет счетов в работе.")  # type: ignore[union-attr]
+        b_empty = InlineKeyboardBuilder()
+        if can_start:
+            b_empty.button(text="💼 Счёт в работу", callback_data="gd_invstart:list")
+            b_empty.adjust(1)
+        await cb.message.answer(  # type: ignore[union-attr]
+            "✅ Нет счетов в работе.",
+            reply_markup=b_empty.as_markup() if can_start else None,
+        )
         return
 
     # Карточка «Осталось закупить» — план − факт по 4 категориям.
@@ -542,6 +577,8 @@ async def gd_invoices_work_refresh(cb: CallbackQuery, db: Database) -> None:
         if amt:
             label += f" ({amt})"
         b.button(text=label[:60], callback_data=f"gd_work:view:{inv['id']}")
+    if can_start:
+        b.button(text="💼 Счёт в работу", callback_data="gd_invstart:list")
     b.button(text="🔄 Обновить", callback_data="gd_work:refresh")
     b.button(text="⬅️ Назад", callback_data="nav:home")
     b.adjust(1)
@@ -569,6 +606,9 @@ async def gd_invoices_work_view(cb: CallbackQuery, db: Database) -> None:
         return
 
     b = InlineKeyboardBuilder()
+    # №184: из карточки счёта ГД может сразу запустить его в работу.
+    if _gd_invstart_eligible(inv) and bool(cb.from_user) and await _is_gd(db, cb.from_user.id):
+        b.button(text="💼 Счёт в работу", callback_data=f"gd_invstart:pick:{invoice_id}")
     b.button(text="💬 Сообщения", callback_data=f"inv_msgs:{invoice_id}")
     b.button(text="⬅️ Назад к списку", callback_data="gd_work:refresh")
     b.adjust(1)
@@ -595,6 +635,111 @@ async def gd_invoices_work_view(cb: CallbackQuery, db: Database) -> None:
     )
 
     await cb.message.answer(text, reply_markup=b.as_markup())  # type: ignore[union-attr]
+
+
+# ---------------------------------------------------------------------------
+# №184: «Счёт в работу» со стороны ГД — отдельная кнопка внутри «Счета в работе ГД»
+# ---------------------------------------------------------------------------
+
+@router.callback_query(F.data == "gd_invstart:list")
+async def gd_invstart_list(cb: CallbackQuery, db: Database) -> None:
+    """Счета, которые ГД может запустить в работу: ждут оплаты или кредитные."""
+    if not await require_role_callback(cb, db, roles=[Role.GD]):
+        return
+    await cb.answer()
+
+    invoices = await db.list_invoices(
+        statuses=[InvoiceStatus.PENDING_PAYMENT, InvoiceStatus.CREDIT],
+        limit=30,
+    )
+    # Без создателя (РП/менеджера) счёт запускать некому подтверждать — не показываем.
+    invoices = [i for i in invoices if i.get("created_by")]
+
+    if not invoices:
+        await cb.message.answer(  # type: ignore[union-attr]
+            "✅ Нет счетов, ожидающих запуска в работу.\n"
+            "<i>Сюда попадают счета со статусом «ждёт оплаты» и кредитные.</i>"
+        )
+        return
+
+    b = InlineKeyboardBuilder()
+    for inv in invoices:
+        num = inv.get("invoice_number") or f"#{inv['id']}"
+        addr = (inv.get("object_address") or "")[:25]
+        try:
+            amt = f"{float(inv.get('amount', 0)):,.0f}₽"
+        except (ValueError, TypeError):
+            amt = ""
+        icon = "🏦" if inv.get("status") == InvoiceStatus.CREDIT else "⏳"
+        label = f"{icon} №{num}"
+        if addr:
+            label += f" — {addr}"
+        if amt:
+            label += f" ({amt})"
+        b.button(text=label[:60], callback_data=f"gd_invstart:pick:{inv['id']}")
+    b.button(text="⬅️ Назад", callback_data="gd_work:refresh")
+    b.adjust(1)
+
+    await cb.message.answer(  # type: ignore[union-attr]
+        f"💼 <b>Счёт в работу</b> ({len(invoices)})\n\n"
+        "Выберите счёт. Дальше те же шаги, что у менеджера: источник клиента,\n"
+        "дата оплаты, первый платёж, срок по договору, 4 расчётные суммы, вложения.\n"
+        "После подтверждения оплаты счёт перейдёт в работу.",
+        reply_markup=b.as_markup(),
+    )
+
+
+@router.callback_query(F.data.startswith("gd_invstart:pick:"))
+async def gd_invstart_pick(cb: CallbackQuery, state: FSMContext, db: Database) -> None:
+    """ГД выбрал счёт — запускаем визард менеджера (InvoiceStartSG) от его имени."""
+    if not await require_role_callback(cb, db, roles=[Role.GD]):
+        return
+    await cb.answer()
+
+    try:
+        invoice_id = int((cb.data or "").split(":")[-1])
+    except (ValueError, IndexError):
+        return
+
+    inv = await db.get_invoice(invoice_id)
+    if not inv:
+        await cb.message.answer("❌ Счёт не найден.")  # type: ignore[union-attr]
+        return
+    if not _gd_invstart_eligible(inv):
+        await cb.message.answer(  # type: ignore[union-attr]
+            f"⚠️ Счёт №{inv.get('invoice_number')} в статусе «{inv.get('status')}» — "
+            "в работу запускаются только счета «ждёт оплаты» и кредитные."
+        )
+        return
+    if not inv.get("created_by"):
+        await cb.message.answer(  # type: ignore[union-attr]
+            f"⚠️ У счёта №{inv.get('invoice_number')} нет создателя (РП/менеджера) — "
+            "запуск в работу невозможен. Уточните счёт у менеджера."
+        )
+        return
+
+    await state.clear()
+    await state.update_data(
+        invoice_id=inv["id"],
+        invoice_number=inv.get("invoice_number") or "",
+        invoice_data=dict(inv),
+        gd_initiated=True,
+    )
+    await state.set_state(InvoiceStartSG.client_source)
+
+    b = InlineKeyboardBuilder()
+    b.button(text="👤 Мой клиент (50/50)", callback_data="inv_src:own")
+    b.button(text="📋 Лид от ГД (75/25)", callback_data="inv_src:gd_lead")
+    b.button(text="⬅️ Назад", callback_data="nav:home")
+    b.adjust(1)
+
+    await cb.message.answer(  # type: ignore[union-attr]
+        f"Счёт №{inv.get('invoice_number')} выбран.\n"
+        f"📍 Адрес: {inv.get('object_address') or '-'}\n"
+        f"💰 Сумма: {float(inv.get('amount') or 0):,.0f}₽\n\n"
+        "❓ <b>Источник клиента</b> (влияет на распределение прибыли):",
+        reply_markup=b.as_markup(),
+    )
 
 
 # ---------------------------------------------------------------------------

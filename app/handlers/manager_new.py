@@ -1109,8 +1109,28 @@ async def invoice_start_est_logistics(message: Message, state: FSMContext) -> No
     mgr_share = _pp["manager_zp"]
     split_label = "Лид ГД (75/25)" if client_source == "gd_lead" else "Мой клиент (50/50)"
 
+    # №184: визард запускает сам ГД со своего экрана «Счета в работе ГД».
+    # Тогда «ваша доля» — это доля ГД, а финальная кнопка сразу подтверждает оплату.
+    gd_initiated = bool(data.get("gd_initiated"))
+    if gd_initiated:
+        split_block = (
+            f"💰 <b>Распределение ({split_label}):</b>\n"
+            f"  ЗП РП (10%): {rp_zp:,.0f}₽\n"
+            f"  ЗП менеджер: {mgr_share:,.0f}₽\n"
+            f"  Доля ГД: {_pp['gd_profit']:,.0f}₽\n\n"
+        )
+    else:
+        split_block = (
+            f"💰 <b>Распределение ({split_label}):</b>\n"
+            f"  ЗП РП (10%): {rp_zp:,.0f}₽\n"
+            f"  Ваша доля: {mgr_share:,.0f}₽\n\n"
+        )
+
     b = InlineKeyboardBuilder()
-    b.button(text="✅ Отправить ГД", callback_data="inv_start:send")
+    b.button(
+        text="✅ Подтвердить оплату" if gd_initiated else "✅ Отправить ГД",
+        callback_data="inv_start:send",
+    )
     b.button(text="⏭ Без вложений", callback_data="inv_start:send_no_attach")
     b.button(text="⬅️ Назад", callback_data="nav:home")
     b.adjust(1)
@@ -1127,9 +1147,7 @@ async def invoice_start_est_logistics(message: Message, state: FSMContext) -> No
         f"  ─────────────\n"
         f"  Расч.себестоимость: {est_total:,.0f}₽\n"
         f"  Расч.прибыль: {est_profit:,.0f}₽ ({est_pct:.1f}%)\n\n"
-        f"💰 <b>Распределение ({split_label}):</b>\n"
-        f"  ЗП РП (10%): {rp_zp:,.0f}₽\n"
-        f"  Ваша доля: {mgr_share:,.0f}₽\n\n"
+        f"{split_block}"
         "📎 Прикрепите документы (необязательно: счёт, договор, приложение)\n"
         "или сразу нажмите «⏭ Без вложений».",
         reply_markup=b.as_markup(),
@@ -1160,20 +1178,24 @@ async def invoice_start_send(
     notifier: Notifier,
     integrations: IntegrationHub,
 ) -> None:
-    if not await require_role_callback(cb, db, roles=ALL_MANAGER_ROLES):
+    # №184: тот же визард запускает и сам ГД со своего экрана «Счета в работе ГД».
+    # Флаг gd_initiated ставит только обработчик gd.py (gd_invstart:pick), поэтому
+    # роль проверяем по нему: без флага — менеджерские роли, с флагом — только ГД.
+    data = await state.get_data()
+    allowed_roles = [Role.GD] if data.get("gd_initiated") else ALL_MANAGER_ROLES
+    if not await require_role_callback(cb, db, roles=allowed_roles):
         return
     await cb.answer()
     u = cb.from_user
     if not u:
         return
 
-    data = await state.get_data()
     invoice_id = data["invoice_id"]
     invoice_number = data["invoice_number"]
     inv_data = data.get("invoice_data", {})
     attachments = data.get("attachments", [])
 
-    gd_id = await resolve_default_assignee(db, config, Role.GD)
+    gd_id = u.id if data.get("gd_initiated") else await resolve_default_assignee(db, config, Role.GD)
     if not gd_id:
         await cb.message.answer("⚠️ ГД не найден.")  # type: ignore[union-attr]
         await state.clear()
@@ -1216,7 +1238,7 @@ async def invoice_start_send(
 
     # Create task for GD
     role = await _current_role(db, u.id)
-    role_label = {"manager_kv": "Менеджер КВ", "manager_kia": "Менеджер КИА", "manager_npn": "Менеджер НПН"}.get(role or "", "Менеджер")
+    role_label = {"manager_kv": "Менеджер КВ", "manager_kia": "Менеджер КИА", "manager_npn": "Менеджер НПН", "gd": "ГД"}.get(role or "", "Менеджер")
 
     try:
         await db.audit(
@@ -1357,8 +1379,14 @@ async def invoice_start_send(
 
     menu_role, isolated_role = await _current_menu(db, u.id)
     await state.clear()
+    done_text = (
+        f"✅ Счёт №{invoice_number}: данные сохранены. Нажмите «✅ Подтвердить оплату» "
+        "в карточке выше — счёт перейдёт в работу."
+        if data.get("gd_initiated")
+        else f"✅ Счёт №{invoice_number} отправлен на подтверждение ГД."
+    )
     await cb.message.answer(  # type: ignore[union-attr]
-        f"✅ Счёт №{invoice_number} отправлен на подтверждение ГД.",
+        done_text,
         reply_markup=private_only_reply_markup(
             cb.message,
             main_menu(
