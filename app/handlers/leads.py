@@ -527,16 +527,26 @@ async def lead_card_assign(
         await cb.answer("Лид не найден.", show_alert=True)
         return
 
+    # Слово владельца 04.12: ошибочную передачу можно исправить — ГД и РП
+    # передают заявку повторно, прежний держатель получает уведомление.
+    prev_owner_id: int | None = None
     if lead.get("claimed_by"):
-        owner = await db.get_user_optional(int(lead["claimed_by"]))
-        await cb.answer(f"Лид уже в работе: {_user_label(owner)}", show_alert=True)
-        return
+        try:
+            prev_owner_id = int(lead["claimed_by"])
+        except (TypeError, ValueError):
+            prev_owner_id = None
 
     users = [x for x in await db.find_users_by_role(role, limit=10) if x.is_active]
     if not users:
         await cb.answer(f"Нет активного сотрудника: {CALL_TARGET_LABELS[target]}.", show_alert=True)
         return
     assignee = next((x for x in users if x.telegram_id == u.id), users[0])
+
+    if prev_owner_id == assignee.telegram_id:
+        await cb.answer(
+            f"Лид уже в работе: {_user_label(assignee)}", show_alert=True,
+        )
+        return
 
     items = dict(_lead_card_items(lead))
     where = "Авито" if _is_avito(lead) else "сайта"
@@ -561,11 +571,19 @@ async def lead_card_assign(
             "rp_id": u.id,
             "rp_username": u.username or "",
             "assigned_role": str(role),
+            "lead_row_id": int(callback_data.lead_id),
         },
     )
     await db.assign_lead(callback_data.lead_id, assignee.telegram_id)
 
     assignee_label = _user_label(assignee)
+    # Прежний держатель узнаёт, что заявку забрали (ошибочная передача исправлена).
+    if prev_owner_id and prev_owner_id not in (u.id, assignee.telegram_id):
+        await notifier.safe_send(
+            prev_owner_id,
+            f"↩️ Заявка передана другому: {assignee_label}\n"
+            f"📝 {lead.get('name') or '—'} (amoCRM #{lead.get('amo_lead_id')})",
+        )
     if assignee.telegram_id != u.id:
         await notifier.safe_send(
             assignee.telegram_id,
@@ -583,7 +601,7 @@ async def lead_card_assign(
     except Exception:
         log.exception("Failed to sync lead task %s", task.get("id"))
 
-    if target in ("kv", "kia") and integrations.amocrm:
+    if target in ("kv", "kia", "rp") and integrations.amocrm:
         amo_lead_id = lead.get("amo_lead_id")
         if amo_lead_id:
             amo_user_id = await _resolve_amo_user_id(db, integrations.amocrm, assignee.telegram_id)

@@ -87,6 +87,8 @@ MGR_BTN_ADV_DISTRIBUTE_BASE = "💰 Наполнить ЗП из аванса"
 MGR_BTN_DEPO_TO_ADV_BASE = "↔️ Депо → Аванс"
 
 # --- RP-specific buttons (new layout March 2026) ---
+# Слово владельца 04.12.2026: входящие заявки и задачи у РП — как у ГД.
+RP_BTN_INBOX_RP = "📥 Входящие для РП"
 RP_BTN_CHECK_KP = "Проверка КП / Выставление Счета"
 RP_BTN_CHAT_GD = "Чат с ГД"
 RP_BTN_GD_CONTACT = "📞 Связь с ГД"
@@ -196,13 +198,14 @@ def _role_primary_action_rows(role: str | None) -> list[list[str]]:
         ]
     if role == Role.RP:
         return [
-            [RP_BTN_CHECK_KP, RP_BTN_CHAT_GD],
-            [RP_BTN_INVOICES_WORK, RP_BTN_MGR_KV],
-            [RP_BTN_INVOICES_PAY, RP_BTN_MGR_KIA],
-            [RP_BTN_EDO, RP_BTN_MONTAZH],
-            [RP_BTN_INVOICE_CLOSED, RP_BTN_LEAD],
-            [RP_BTN_GD_CONTACT, RP_BTN_MORE],
-            [MGR_BTN_REMIND, RP_BTN_CANCEL],
+            [RP_BTN_INBOX_RP, RP_BTN_CHECK_KP],
+            [RP_BTN_CHAT_GD, RP_BTN_INVOICES_WORK],
+            [RP_BTN_INVOICES_PAY, RP_BTN_MGR_KV],
+            [RP_BTN_MGR_KIA, RP_BTN_EDO],
+            [RP_BTN_MONTAZH, RP_BTN_INVOICE_CLOSED],
+            [RP_BTN_LEAD, RP_BTN_GD_CONTACT],
+            [RP_BTN_MORE, MGR_BTN_REMIND],
+            [RP_BTN_CANCEL],
         ]
     if role == Role.TD:
         # TD merged into GD — redirect to GD menu
@@ -432,6 +435,7 @@ def main_menu(
     isolated_role: bool = False,
     rp_tasks: int = 0,
     rp_messages: int = 0,
+    rp_inbox_unread: int = 0,
     npn_tasks: int = 0,
     npn_messages: int = 0,
     rp_check_kp: int = 0,
@@ -457,6 +461,10 @@ def main_menu(
         inbox_label = f"{MGR_BTN_INBOX} 🔴{unread}"
 
     # №165: rp_inbox_label (RP_BTN_INBOX_SALES) удалён — кнопки нет на клавиатурах
+    # Слово владельца 04.12.2026: у РП снова есть входящие — «📥 Входящие для РП».
+    rp_inbox_label = RP_BTN_INBOX_RP
+    if rp_inbox_unread > 0:
+        rp_inbox_label += f" 🔴{rp_inbox_unread}"
 
     # GD inbox uses separate counter (tasks only, excl. invoices & payment confirms)
     _gd_count = gd_inbox_unread if gd_inbox_unread is not None else unread
@@ -532,6 +540,8 @@ def main_menu(
                 if btn in _chan_labels:
                     row[i] = _chan_labels[btn]
                 # RP per-button badges
+                if btn == RP_BTN_INBOX_RP and rp_inbox_unread > 0:
+                    row[i] = rp_inbox_label
                 if btn == RP_BTN_CHECK_KP and rp_check_kp > 0:
                     row[i] = f"{RP_BTN_CHECK_KP} 🔴{rp_check_kp}"
                 if btn == RP_BTN_INVOICES_PAY and rp_invoices_pay > 0:

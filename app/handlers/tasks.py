@@ -122,6 +122,35 @@ async def _maybe_mark_lead_tracking_response(db: Database, task: dict[str, Any] 
     await db.update_lead_tracking_response(lead_tracking_id)
 
 
+async def _release_lead_after_reject(db: Database, task: dict[str, Any] | None) -> None:
+    """Отклонение задачи по заявке возвращает заявку в свободные.
+
+    Слово владельца 04.12.2026: ошибочно переданная заявка не должна оставаться
+    закреплённой за тем, кто задачу отклонил. Освобождаем, только если заявка
+    всё ещё за тем же сотрудником, которому была назначена задача.
+    """
+    if not task or task.get("type") not in {
+        TaskType.LEAD_TO_PROJECT, TaskType.GD_TASK, TaskType.ASSIGN_LEAD,
+    }:
+        return
+    payload = try_json_loads(task.get("payload_json"))
+    try:
+        lead_id = int(payload.get("lead_row_id"))
+    except (TypeError, ValueError):
+        return
+    try:
+        lead = await db.get_lead(lead_id)
+    except KeyError:
+        return
+    holder = lead.get("claimed_by")
+    try:
+        assigned = int(task.get("assigned_to") or 0)
+    except (TypeError, ValueError):
+        assigned = 0
+    if holder and assigned and int(holder) == assigned:
+        await db.release_lead(lead_id)
+
+
 async def _notify_task_creator_done(
     db: Database,
     notifier: Notifier,
@@ -583,6 +612,7 @@ async def task_actions(
             await cb.answer("Задача уже была обработана.", show_alert=True)
             return
         await _maybe_mark_lead_tracking_response(db, task)
+        await _release_lead_after_reject(db, task)
         await integrations.sync_task(task, project_code=project.get("code", "") if project else "")
         await _safe_edit_task_markup(cb.message, reply_markup=None)
         await state.clear()
@@ -648,6 +678,7 @@ async def task_actions(
         if task is None:
             await cb.answer("Задача уже была обработана.", show_alert=True)
             return
+        await _release_lead_after_reject(db, task)
         await integrations.sync_task(task, project_code=project.get("code", "") if project else "")
         await _safe_edit_task_markup(cb.message, reply_markup=None)
         await state.clear()

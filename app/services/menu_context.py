@@ -56,6 +56,7 @@ async def build_menu_context(
         "npn_messages": 0,
     }
     if Role.RP in roles:
+        context["rp_inbox_unread"] = await db.count_rp_inbox_tasks(user_id)
         context["rp_check_kp"] = await db.count_rp_check_kp_tasks(user_id)
         context["rp_invoices_pay"] = await db.count_rp_invoice_pay_tasks(user_id)
         context["rp_ch_mgr_kv"] = await db.count_rp_channel_unread(user_id, "rp_to_manager_kv")

@@ -2246,6 +2246,24 @@ class Database:
         row = await cur.fetchone()
         return row[0] if row else 0
 
+    async def count_rp_inbox_tasks(self, user_id: int) -> int:
+        """Счётчик «📥 Входящие для РП» — по тем же правилам, что и список.
+
+        Слово владельца 04.12.2026: как у ГД — без своих исходящих и без типов,
+        которые у РП вынесены в отдельные кнопки.
+        """
+        cur = await self.conn.execute(
+            "SELECT COUNT(*) FROM tasks "
+            "WHERE assigned_to = ? AND status IN ('open', 'in_progress') "
+            "AND (created_by IS NULL OR created_by != ?) "
+            "AND type NOT IN ('check_kp', 'order_materials', 'order_profile', "
+            "'order_glass', 'delivery_request', 'tinting_request', 'edo_request', "
+            "'invoice_payment', 'self_reminder')",
+            (user_id, user_id),
+        )
+        row = await cur.fetchone()
+        return row[0] if row else 0
+
     async def count_rp_channel_unread(self, user_id: int, channel: str) -> int:
         """Count unread incoming chat messages for RP in a specific channel."""
         cur = await self.conn.execute(
@@ -5312,6 +5330,15 @@ class Database:
         await self.conn.execute(
             "UPDATE leads SET claimed_by = ?, claimed_at = ?, updated_at = ? WHERE id = ?",
             (telegram_id, now, now, lead_id),
+        )
+        await self.conn.commit()
+
+    async def release_lead(self, lead_id: int) -> None:
+        """Вернуть заявку в свободные: снять закрепление (claimed_by/claimed_at)."""
+        now = to_iso(utcnow())
+        await self.conn.execute(
+            "UPDATE leads SET claimed_by = NULL, claimed_at = NULL, updated_at = ? WHERE id = ?",
+            (now, lead_id),
         )
         await self.conn.commit()
 

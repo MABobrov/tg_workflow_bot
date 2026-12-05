@@ -43,6 +43,7 @@ from ..keyboards import (
     RP_BTN_CHECK_KP,
     RP_BTN_CHAT_GD,
     RP_BTN_EDO,
+    RP_BTN_INBOX_RP,
     RP_BTN_INVOICE_CLOSED,
     RP_BTN_INVOICE_END,
     RP_BTN_INVOICE_START,
@@ -136,6 +137,7 @@ async def _rp_auto_refresh(handler, event: Message, data: dict):  # type: ignore
         rp_m = await db_rp.count_rp_role_messages(u.id)
         rp_ckp = await db_rp.count_rp_check_kp_tasks(u.id)
         rp_ipay = await db_rp.count_rp_invoice_pay_tasks(u.id)
+        rp_inbox = await db_rp.count_rp_inbox_tasks(u.id)
         rp_ch_kv = await db_rp.count_rp_channel_unread(u.id, "rp_to_manager_kv")
         rp_ch_kia = await db_rp.count_rp_channel_unread(u.id, "rp_to_manager_kia")
         rp_ch_mont = await db_rp.count_rp_channel_unread(u.id, "montazh")
@@ -146,6 +148,7 @@ async def _rp_auto_refresh(handler, event: Message, data: dict):  # type: ignore
             unread=unread,
             unread_channels=uc,
             rp_tasks=rp_t, rp_messages=rp_m,
+            rp_inbox_unread=rp_inbox,
             rp_check_kp=rp_ckp, rp_invoices_pay=rp_ipay,
             rp_ch_mgr_kv=rp_ch_kv, rp_ch_mgr_kia=rp_ch_kia,
             rp_ch_montazh=rp_ch_mont,
@@ -209,20 +212,77 @@ async def answer_long(
 
 
 # =====================================================================
-# ВХОДЯЩИЕ ОТД.ПРОДАЖ
+# ВХОДЯЩИЕ ДЛЯ РП — как у ГД (слово владельца 04.12.2026)
 # =====================================================================
 
-@router.message(lambda m: (m.text or "").strip().startswith("📥 Входящие Отд.Продаж"))
-async def rp_inbox_sales(message: Message, db: Database) -> None:
+_RP_INBOX_EXCLUDE = {
+    TaskType.CHECK_KP,
+    TaskType.ORDER_MATERIALS,
+    TaskType.ORDER_PROFILE,
+    TaskType.ORDER_GLASS,
+    TaskType.DELIVERY_REQUEST,
+    TaskType.TINTING_REQUEST,
+    TaskType.EDO_REQUEST,
+    TaskType.INVOICE_PAYMENT,
+    TaskType.SELF_REMINDER,
+}
+
+
+@router.message(lambda m: (m.text or "").strip().startswith(RP_BTN_INBOX_RP))
+async def rp_inbox(message: Message, db: Database, config: Config, notifier: Notifier) -> None:
+    """Входящие РП: открытые задачи и заявки, назначенные лично ему.
+
+    Поведение один в один с «📥 Входящие для ГД» (`gd.py`, gd_inbox_all):
+    без своих исходящих, без типов, вынесенных в отдельные кнопки РП;
+    одна задача — сразу карточка с вложениями, несколько — сводка и список.
+    """
     if not await require_role_message(message, db, roles=[Role.RP]):
         return
-    tasks = await db.list_tasks_for_user(message.from_user.id, limit=30)  # type: ignore[union-attr]
+    user_id = message.from_user.id  # type: ignore[union-attr]
+
+    tasks_raw = await db.list_tasks_for_user(
+        assigned_to=user_id,
+        statuses=[TaskStatus.OPEN, TaskStatus.IN_PROGRESS],
+        limit=50,
+        exclude_created_by=user_id,
+    )
+    tasks = [t for t in tasks_raw if t.get("type") not in _RP_INBOX_EXCLUDE]
+
     if not tasks:
-        await message.answer("📥 Входящих задач нет ✅")
+        await message.answer("✅ Нет входящих задач.")
         return
+
+    if len(tasks) == 1:
+        from .tasks import send_task_open_card
+
+        task = tasks[0]
+        await send_task_open_card(
+            message, db, config, task, resolve_active_menu_role(user_id, Role.RP),
+        )
+        attaches = await db.list_attachments(int(task["id"]))
+        if attaches:
+            await message.answer(f"📎 Вложения: {len(attaches)}")
+            for a in attaches[:10]:
+                await notifier.safe_send_media(
+                    user_id, a["file_type"], a["tg_file_id"], caption=a.get("caption"),
+                )
+        return
+
+    n_leads = sum(
+        1 for t in tasks
+        if t.get("type") in (TaskType.LEAD_TO_PROJECT, TaskType.ASSIGN_LEAD)
+    )
+    n_other = len(tasks) - n_leads
+    parts = []
+    if n_leads:
+        parts.append(f"🎯 Лидов: {n_leads}")
+    if n_other:
+        parts.append(f"📋 Прочих: {n_other}")
+
     await message.answer(
-        f"📥 <b>Входящие Отд.Продаж</b> ({len(tasks)}):\n\n"
-        "Нажмите на задачу для просмотра:",
+        f"<b>📥 Входящие для РП</b> ({len(tasks)})\n"
+        f"{' | '.join(parts)}\n\n"
+        "Выберите задачу:",
         reply_markup=tasks_kb(tasks, back_callback="nav:home"),
     )
 
