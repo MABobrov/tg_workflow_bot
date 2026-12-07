@@ -33,6 +33,8 @@ from ..services.lead_poller import (
     _extract_source,
     _extract_tags,
     _publish_lead,
+    _notify_roles_lead,
+    _sync_claim_from_responsible,
     _update_published_card,
     _extract_avito_item_id,
     _refresh_lead_note,
@@ -145,6 +147,19 @@ def _coerce_int(val: Any) -> int | None:
         return None
 
 
+def _is_fresh_lead(lead_row: dict, minutes: int = 5) -> bool:
+    """Лид создан недавно (не старше minutes) — по нему ещё не могла уйти
+    карточка поллера, значит мгновенная карточка РП/ГД не дубль."""
+    try:
+        from datetime import datetime, timedelta, timezone
+        created = datetime.fromisoformat(str(lead_row.get("created_at")))
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        return datetime.now(timezone.utc) - created <= timedelta(minutes=minutes)
+    except (TypeError, ValueError):
+        return False
+
+
 async def _process_event(
     db: Database,
     amocrm: AmoCRMService,
@@ -185,6 +200,11 @@ async def _process_event(
         source = _extract_source(full)
         avito_item_id = _extract_avito_item_id(full)
 
+        _prev_resp = None
+        _existing = await db.get_lead_by_amo_id(amo_id)
+        if _existing:
+            _prev_resp = _existing.get("responsible_user_id")
+
         await db.upsert_lead_by_amo_id(
             amo_lead_id=amo_id,
             name=full.get("name") or item.get("name"),
@@ -200,6 +220,16 @@ async def _process_event(
             source=source,
             avito_item_id=avito_item_id,
         )
+
+        # 07.12: смена ответственного в amoCRM = заявка взята сотрудником
+        # (только update/status — при 'add' ответственный стоит по умолчанию).
+        if action in ("update", "status"):
+            try:
+                lead_row_now = await db.get_lead_by_amo_id(amo_id)
+                if lead_row_now:
+                    await _sync_claim_from_responsible(db, lead_row_now, _prev_resp)
+            except Exception:
+                log.exception("amoCRM leads webhook: claim sync failed amo_id=%s", amo_id)
 
         # Mark sheet dirty only if lead is sheet-visible (not in EXCLUDED_STATUS_IDS).
         # Even for excluded leads we keep DB record up-to-date.
@@ -226,6 +256,15 @@ async def _process_event(
                     await _publish_lead(db, notifier, lead_row)
             except Exception:
                 log.exception("amoCRM leads webhook: publish_lead failed amo_id=%s", amo_id)
+            # 07.12, слово владельца: карточка РП/ГД сразу при заявке
+            # (свежий лид — не старше 5 минут, чтобы не дублировать карточку
+            # поллера, если вебхук пришёл позже его такта).
+            try:
+                lead_row = await db.get_lead_by_amo_id(amo_id)
+                if lead_row and _is_fresh_lead(lead_row, minutes=5):
+                    await _notify_roles_lead(db, notifier, lead_row)
+            except Exception:
+                log.exception("amoCRM leads webhook: immediate RP/GD card failed amo_id=%s", amo_id)
 
         log.info(
             "amoCRM leads webhook: %s lead amo_id=%s status=%s",

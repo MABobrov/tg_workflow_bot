@@ -4049,7 +4049,7 @@ class Database:
             cur = await self.conn.execute(
                 "SELECT * FROM invoices WHERE assigned_to = ? "
                 "AND (montazh_stage IS NULL OR montazh_stage IN ('none','assigned')) "
-                "AND status IN ('in_progress', 'paid', 'credit') "
+                "AND status IN ('pending', 'in_progress', 'paid', 'credit') "
                 "AND parent_invoice_id IS NULL "
                 "ORDER BY created_at DESC LIMIT 15",
                 (user_id,),
@@ -4058,7 +4058,7 @@ class Database:
             cur = await self.conn.execute(
                 "SELECT * FROM invoices WHERE "
                 "(montazh_stage IS NULL OR montazh_stage IN ('none','assigned')) "
-                "AND status IN ('in_progress', 'paid', 'credit') "
+                "AND status IN ('pending', 'in_progress', 'paid', 'credit') "
                 "AND parent_invoice_id IS NULL "
                 "ORDER BY created_at DESC LIMIT 15",
             )
@@ -4074,7 +4074,7 @@ class Database:
             cur = await self.conn.execute(
                 "SELECT COUNT(*) FROM invoices WHERE assigned_to = ? "
                 "AND (montazh_stage IS NULL OR montazh_stage IN ('none','assigned')) "
-                "AND status IN ('in_progress', 'paid', 'credit') "
+                "AND status IN ('pending', 'in_progress', 'paid', 'credit') "
                 "AND parent_invoice_id IS NULL",
                 (user_id,),
             )
@@ -4082,7 +4082,7 @@ class Database:
             cur = await self.conn.execute(
                 "SELECT COUNT(*) FROM invoices WHERE "
                 "(montazh_stage IS NULL OR montazh_stage IN ('none','assigned')) "
-                "AND status IN ('in_progress', 'paid', 'credit') "
+                "AND status IN ('pending', 'in_progress', 'paid', 'credit') "
                 "AND parent_invoice_id IS NULL",
             )
         row = await cur.fetchone()
@@ -5587,6 +5587,23 @@ class Database:
             )
         rows = await cur.fetchall()
         return [dict(r) for r in rows]
+
+    async def list_unpublished_leads(
+        self, since_iso: str, status_ids: set[int], limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Лиды без карточки в рабочем чате (07.12, слово владельца: карточка
+        должна приходить быстро и с телефоном — досылка, если отправка сорвалась)."""
+        placeholders = ",".join("?" for _ in status_ids)
+        cur = await self.conn.execute(
+            f"""
+            SELECT * FROM leads
+            WHERE workchat_message_id IS NULL AND avito_stub_merged = 0
+              AND claimed_by IS NULL AND created_at >= ? AND status_id IN ({placeholders})
+            ORDER BY created_at ASC LIMIT ?
+            """,
+            (since_iso, *status_ids, limit),
+        )
+        return [dict(r) for r in await cur.fetchall()]
 
     async def list_unescalated_leads(
         self, older_than_iso: str, status_ids: set[int] | None = None,

@@ -599,6 +599,18 @@ async def main() -> None:
                 "webhook endpoint NOT registered. Add the secret to enable inbound traffic."
             )
 
+        # 07.12: приёмник сообщений чатов amoCRM (Авито) — только авто-закрепление
+        # заявки за ответившим сотрудником; auth — секретный адрес (nginx path token).
+        if db is not None:
+            from .handlers.amocrm_webhook import handle_amocrm_pipeline_message_webhook
+            _db_for_pipeline = db
+            async def _handle_pipeline_msg_webhook(request: web.Request) -> web.Response:
+                return await handle_amocrm_pipeline_message_webhook(
+                    request, db=_db_for_pipeline, bg_tasks=_webhook_bg_tasks,
+                )
+            webapp.router.add_post("/webhooks/amocrm/pipeline", _handle_pipeline_msg_webhook)
+            log.info("amoCRM pipeline messages webhook registered at /webhooks/amocrm/pipeline")
+
         if config.amocrm_leads_webhook_secret and amocrm_service is not None:
             from .handlers.amocrm_leads_webhook import handle_amocrm_leads_webhook
             _leads_secret = config.amocrm_leads_webhook_secret

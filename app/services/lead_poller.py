@@ -184,15 +184,20 @@ def _lead_card_text(
     *,
     emoji: str = "⚠️",
     title: str | None = None,
+    claimer_name: str | None = None,
 ) -> str:
     """Карточка лида в эталонном дизайне (assets/card_etalon.png).
 
     Шапка — только emoji + название; тело — <pre> с выровненными по правому
-    краю значениями; «не взят» — строкой под линией ━ (footer).
+    краю значениями; footer — «В работе: <сотрудник>», если заявка взята
+    (07.12, слово владельца), иначе «не взят» строкой под линией ━.
     """
     items = _lead_card_items(lead_data)
     longest = max(3 + len(label) + len(value) for label, value in items)
-    footer = ("Не взят", f"> {ESCALATION_MINUTES} минут")
+    if claimer_name:
+        footer = ("В работе", claimer_name)
+    else:
+        footer = ("Не взят", f"> {ESCALATION_MINUTES} минут")
     width = max(32, min(52, longest + 2))
     return format_card_section(
         emoji=emoji,
@@ -618,7 +623,9 @@ async def _update_published_card(
         await notifier.bot.edit_message_text(
             chat_id=int(notifier.work_chat_id),
             message_id=int(msg_id),
-            text=_lead_card_text(lead_row, emoji="🔔"),
+            text=_lead_card_text(
+                lead_row, emoji="🔔", claimer_name=await _claimer_label(db, lead_row),
+            ),
             reply_markup=_lead_card_kb(int(lead_row["id"])),
             disable_web_page_preview=True,
         )
@@ -650,6 +657,76 @@ async def _escalate_lead(
 
     await db.set_lead_escalated(int(lead_row["id"]))
     log.info("Escalated unclaimed lead %s (amo=%s)", lead_row["id"], lead_row["amo_lead_id"])
+
+
+async def _claimer_label(db: Database, lead_row: dict[str, Any]) -> str | None:
+    """Имя взявшего заявку для карточки (07.12: в карточке видно, кто взял)."""
+    claimed_by = lead_row.get("claimed_by")
+    if not claimed_by:
+        return None
+    try:
+        u = await db.get_user_optional(int(claimed_by))
+    except (TypeError, ValueError):
+        return None
+    if not u:
+        return None
+    name = u.full_name or (f"@{u.username}" if u.username else str(claimed_by))
+    # 07.12, слово владельца: в карточке только имя — Павел / Сергей / Кирилл
+    # (без фамилии и приписки «Инфоперегородки»).
+    first = name.split()[0] if name.split() else name
+    return first if 2 <= len(first) <= 14 else name
+
+
+async def _notify_roles_lead(
+    db: Database,
+    notifier: Notifier,
+    lead_row: dict[str, Any],
+) -> None:
+    """07.12, слово владельца: карточка лида приходит РП и ГД СРАЗУ при
+    заявке; вторая-напоминание — через 15 минут, если лид не взят."""
+    card = _lead_card_text(
+        lead_row, emoji="🔔", claimer_name=await _claimer_label(db, lead_row),
+    )
+    kb = _lead_card_kb(int(lead_row["id"]))
+    for role in (Role.RP, Role.GD):
+        for u in await db.find_users_by_role(role, limit=10):
+            await notifier.safe_send(u.telegram_id, card, reply_markup=kb)
+    log.info("Lead %s (amo=%s): card sent to RP/GD immediately",
+             lead_row["id"], lead_row.get("amo_lead_id"))
+
+
+async def _sync_claim_from_responsible(
+    db: Database,
+    lead_row: dict[str, Any],
+    prev_resp: int | None,
+) -> None:
+    """07.12, слово владельца: смена ответственного в amoCRM = заявка взята
+    сотрудником. Бот отмечает заявку взятой — статистика «взято/не взято» и
+    напоминание 15 минут показывают верную информацию. Работает ТОЛЬКО при
+    смене (у новых заявок ответственный стоит по умолчанию — это не взятие)."""
+    try:
+        new_resp = lead_row.get("responsible_user_id")
+        if not new_resp or prev_resp is None or int(prev_resp) == int(new_resp):
+            return
+        if lead_row.get("claimed_by"):
+            return
+        mapping = await db.get_setting("amo_resp_to_tg")
+        if not mapping:
+            return
+        import json as _json
+        try:
+            m = _json.loads(mapping)
+        except (TypeError, ValueError):
+            return
+        tg_id = m.get(str(int(new_resp)))
+        if not tg_id:
+            return
+        ok = await db.claim_lead(int(lead_row["id"]), int(tg_id))
+        if ok:
+            log.info("Lead %s (amo=%s): claimed via amo responsible %s -> tg %s",
+                     lead_row["id"], lead_row.get("amo_lead_id"), new_resp, tg_id)
+    except Exception:
+        log.exception("Failed to sync claim from amo responsible")
 
 
 async def _extract_contact_info(
@@ -810,6 +887,8 @@ async def _poll_new_leads(
         # publish to work chat only for Неразобранное / лиды от робота
         if status_id and int(status_id) in NOTIFY_STATUS_IDS:
             await _publish_lead(db, notifier, lead_row)
+            # 07.12: карточка РП/ГД сразу + напоминание через 15 минут.
+            await _notify_roles_lead(db, notifier, lead_row)
 
         # rate-limit: avoid hitting amoCRM API limits
         await asyncio.sleep(0.25)
@@ -833,6 +912,23 @@ async def _check_escalations(db: Database, notifier: Notifier) -> None:
                 await db.mark_lead_stub_merged(int(lead_row["amo_lead_id"]))
                 continue
         await _escalate_lead(db, notifier, lead_row)
+
+
+async def _republish_missing_cards(
+    db: Database,
+    notifier: Notifier,
+) -> None:
+    """Самовосстановление публикации (07.12, слово владельца): если первая
+    отправка карточки (вебхук) сорвалась — досылаем карточку не позже такта
+    poller'а. К моменту досылки телефон контакта уже в базе — карточка полная."""
+    since = to_iso(utcnow() - timedelta(hours=24))
+    try:
+        rows = await db.list_unpublished_leads(since, NOTIFY_STATUS_IDS)
+    except Exception:
+        log.exception("Failed to list unpublished leads")
+        return
+    for lead_row in rows:
+        await _publish_lead(db, notifier, lead_row)
 
 
 async def _sync_lead_statuses(
@@ -876,6 +972,7 @@ async def _sync_lead_statuses(
             local_lead = await db.get_lead_by_amo_id(amo_id)
             if local_lead is None:
                 continue
+            prev_resp = local_lead.get("responsible_user_id")
 
             # Update status if changed
             local_status = local_lead.get("status_id")
@@ -911,6 +1008,12 @@ async def _sync_lead_statuses(
                 if await _refresh_lead_note(db, amocrm, amo_id, resp_id):
                     changed = True
                 await asyncio.sleep(0.2)
+
+            # 07.12: смена ответственного в amoCRM = заявка взята сотрудником.
+            if remote_status is not None and int(remote_status) not in TERMINAL_STATUS_IDS:
+                fresh_row = await db.get_lead_by_amo_id(amo_id)
+                if fresh_row:
+                    await _sync_claim_from_responsible(db, fresh_row, prev_resp)
 
             if changed:
                 await db.mark_sheet_dirty("leads", True)
@@ -974,6 +1077,9 @@ async def lead_poller_loop(
             if new_ts > last_ts:
                 last_ts = new_ts
                 await db.set_setting("lead_poller_last_ts", str(last_ts))
+
+            # 07.12: досылка карточек, чья первая отправка сорвалась (до эскалаций).
+            await _republish_missing_cards(db, notifier)
 
             await _check_escalations(db, notifier)
 

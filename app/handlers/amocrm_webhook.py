@@ -107,6 +107,116 @@ def _parse_event(payload: dict[str, Any]) -> AmoChatEvent | None:
     )
 
 
+async def handle_amocrm_pipeline_message_webhook(
+    request: web.Request,
+    *,
+    db,
+    bg_tasks: set[asyncio.Task],
+) -> web.Response:
+    """07.12, слово владельца: сообщения чатов amoCRM (Авито и др.) — только
+    для авто-закрепления заявки за ответившим сотрудником.
+
+    Отдельный приёмник (auth — секретный адрес, как у вебхука лидов; nginx
+    переписывает /webhooks/amocrm/messages/<token> сюда). Виртуальный менеджер
+    сюда НЕ подключён — Анна не отвечает в чаты Авито.
+    """
+    body_bytes = await request.read()
+    try:
+        payload = json.loads(body_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        log.warning("amoCRM pipeline messages webhook: bad JSON (len=%d)", len(body_bytes))
+        return web.Response(status=400, text="Bad JSON")
+    if not isinstance(payload, dict):
+        return web.Response(status=400, text="Payload must be a JSON object")
+
+    # Первое живое событие логируем целиком — формат amoCRM уточняется по факту.
+    log.info("amoCRM pipeline messages webhook: payload=%s", json.dumps(payload, ensure_ascii=False)[:1500])
+
+    async def _process() -> None:
+        try:
+            await _pipeline_auto_claim(db, payload)
+        except Exception:
+            log.exception("amoCRM pipeline auto-claim crashed")
+
+    task = asyncio.create_task(_process(), name="amocrm_pipeline_msg_process")
+    bg_tasks.add(task)
+    task.add_done_callback(bg_tasks.discard)
+    return web.json_response({"status": "accepted"})
+
+
+def _find_first(node: Any, key: str) -> Any:
+    """Рекурсивный поиск первого значения ключа в вложенных dict/list."""
+    if isinstance(node, dict):
+        if key in node and node[key] not in (None, ""):
+            return node[key]
+        for v in node.values():
+            found = _find_first(v, key)
+            if found is not None:
+                return found
+    elif isinstance(node, list):
+        for v in node:
+            found = _find_first(v, key)
+            if found is not None:
+                return found
+    return None
+
+
+def _is_outgoing(payload: dict[str, Any]) -> bool:
+    """Исходящее сообщение = ответ сотрудника. amoCRM помечает исходящие
+    событием add_outgoing_message и/или author с типом пользователя."""
+    text = json.dumps(payload, ensure_ascii=False).lower()
+    if "outgoing" in text:
+        return True
+    author = _find_first(payload, "author") or _find_first(payload, "sender")
+    if isinstance(author, dict):
+        if str(author.get("type") or "").lower() in {"user", "manager", "employee"}:
+            return True
+        if "id" in author and "client_id" not in author:
+            return True
+    return False
+
+
+async def _pipeline_auto_claim(db, payload: dict[str, Any]) -> None:
+    """Ответ сотрудника посетителю → заявка закрепляется за сотрудником."""
+    from ..services.lead_poller import _sync_claim_from_responsible
+
+    if not _is_outgoing(payload):
+        return
+    amo_lead_id_raw = _find_first(payload, "lead_id") or _find_first(payload, "entity_id")
+    try:
+        amo_lead_id = int(amo_lead_id_raw) if amo_lead_id_raw else None
+    except (TypeError, ValueError):
+        amo_lead_id = None
+    if not amo_lead_id:
+        log.info("amoCRM pipeline auto-claim: outgoing message without lead_id — skip")
+        return
+    lead_row = await db.get_lead_by_amo_id(amo_lead_id)
+    if not lead_row:
+        log.info("amoCRM pipeline auto-claim: lead amo=%s unknown — skip", amo_lead_id)
+        return
+    if lead_row.get("claimed_by"):
+        return
+    author = _find_first(payload, "author") or _find_first(payload, "sender") or {}
+    author_id = author.get("id") if isinstance(author, dict) else None
+    mapping_raw = await db.get_setting("amo_resp_to_tg")
+    if not mapping_raw or not author_id:
+        log.info("amoCRM pipeline auto-claim: no author id or mapping — skip (amo=%s)", amo_lead_id)
+        return
+    import json as _json
+    try:
+        mapping = _json.loads(mapping_raw)
+    except (TypeError, ValueError):
+        return
+    tg_id = mapping.get(str(int(author_id)))
+    if not tg_id:
+        log.info("amoCRM pipeline auto-claim: author %s not in mapping — skip", author_id)
+        return
+    ok = await db.claim_lead(int(lead_row["id"]), int(tg_id))
+    if ok:
+        log.info("Lead %s (amo=%s): claimed by replying employee (amo user %s -> tg %s)",
+                 lead_row["id"], amo_lead_id, author_id, tg_id)
+
+
 async def handle_amocrm_chat_webhook(
     request: web.Request,
     *,
