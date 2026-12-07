@@ -4571,7 +4571,8 @@ async def installer_work_view_card(
             days_left = (dl_date - _date.today()).days
             dl_str = dl_date.strftime("%d.%m.%Y")
             if days_left < 0:
-                days_left_str = f"⚠️ просрочен на {-days_left} дн."
+                # 07.12 (owner): просроченный дедлайн — мусор, «Осталось» не выводим
+                days_left_str = ""
             elif days_left == 0:
                 days_left_str = "⚠️ сегодня"
             else:
@@ -4598,27 +4599,38 @@ async def installer_work_view_card(
     ]
     if lead_name:
         items.append(("Клиент", lead_name))
-    if dl_str:
-        items.append(("Срок", dl_str))
-    if days_left_str:
-        items.append(("Осталось", days_left_str))
-    if est_total:
-        # Суммы база+итог (без коэффициентов): б/н — две строки, кредит — одна.
+    # 07.12 (owner): Игорю не просрочка, а ориентировочная дата готовности
+    # металла из органайзера (дата оплаты металла + 4 раб. дня, как мост K).
+    metal_ready = ""
+    _mr = str(inv.get("readiness_metal") or "").strip()
+    if _mr:
+        try:
+            from ..services.sheets_sync import _add_business_days
+            from datetime import date as _d2
+            metal_ready = _d2.fromisoformat(_add_business_days(_mr[:10], 4)).strftime("%d.%m.%Y")
+        except (ValueError, TypeError):
+            metal_ready = ""
+    if metal_ready:
+        items.append(("Металл готов (ориент.)", metal_ready))
+    # 07.12 (owner): по стоимости ЗП монтаж — согласованная сумма (расчёт −30%)
+    # и для б.н. ещё строка «+10%» (= кнопке «🔨 В работу»); кредит — без +10%.
+    _agreed = _price_ok_target(inv)
+    if _agreed:
         if _is_credit(inv):
-            items.append(("Монтаж расч.", _f(est_total)))
+            items.append(("ЗП монтаж", _f(_agreed)))
         else:
-            items.append(("Монтаж", _f(est_base)))
-            items.append(("Монтаж+10%", _f(est_total)))
+            items.append(("ЗП монтаж", _f(est_base)))
+            items.append(("ЗП монтаж +10%", _f(_agreed)))
     comment = (inv.get("description") or "").strip()
-    if comment:
+    # 07.12 (owner): прочерк/пусто в описании счёта — не показывать
+    if comment and set(comment) - set("-—–_. "):
         items.append(("Комментарий", comment))
 
-    total = _f(est_total) if est_total else None
     text = _short(format_card_section(
         emoji="🔨",
         title=f"В работу: №{inv_num}",
         items=items,
-        total=total,
+        total=None,
         width=32,
         compact=True,
     ))

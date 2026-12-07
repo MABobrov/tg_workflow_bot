@@ -2852,7 +2852,7 @@ async def _do_montazh_assign(
 
     # Монтаж — расч. сумма по коэффициентам (б/н ×0.67 +10% надбавка, кредит ×0.95
     # без надбавки), как в карточке монтажника «В работу». Lazy-import (circular import).
-    from .installer_new import _calc_est_montazh, _calc_est_montazh_base, _is_credit
+    from .installer_new import _calc_est_montazh, _calc_est_montazh_base, _is_credit, _price_ok_target
     est_val = _calc_est_montazh(inv)
     est_base = _calc_est_montazh_base(inv)
 
@@ -2867,7 +2867,9 @@ async def _do_montazh_assign(
             days_left = (dl_date - _date.today()).days
             dl_str = dl_date.strftime("%d.%m.%Y")
             if days_left < 0:
-                days_left_str = f"просрочен {-days_left} дн."
+                # 07.12: просроченный дедлайн в карточке «Новый счёт» — мусор;
+                # срок остаётся, «Осталось» не выводим
+                days_left_str = ""
             elif days_left == 0:
                 days_left_str = "сегодня"
             else:
@@ -2890,29 +2892,53 @@ async def _do_montazh_assign(
     if lead_name:
         items.append(("Клиент", lead_name))
     # телефон скрыт для монтажника
-    if dl_str:
-        items.append(("Срок", dl_str))
-    if days_left_str:
-        items.append(("Осталось", days_left_str))
-    if est_val:
-        # б/н: база + «Монтаж+10%» (итог); кредит: одна сумма (без +10%).
+    # 07.12 (owner): Игорю не просрочка, а ориентировочная дата готовности
+    # металла из органайзера (дата оплаты металла + 4 раб. дня, как мост K).
+    metal_ready = ""
+    _mr = str(inv.get("readiness_metal") or "").strip()
+    if _mr:
+        try:
+            from ..services.sheets_sync import _add_business_days
+            from datetime import date as _d2
+            metal_ready = _d2.fromisoformat(_add_business_days(_mr[:10], 4)).strftime("%d.%m.%Y")
+        except (ValueError, TypeError):
+            metal_ready = ""
+    if metal_ready:
+        items.append(("Металл готов (ориент.)", metal_ready))
+    # 07.12 (owner): по стоимости ЗП монтаж — согласованная сумма (расчёт −30%)
+    # и для б.н. ещё строка «+10%» (= кнопке «🔨 В работу»); кредит — без +10%.
+    _agreed = _price_ok_target(inv)
+    if _agreed:
         if _is_credit(inv):
-            items.append(("Монтаж расч.", _f(est_val)))
+            items.append(("ЗП монтаж", _f(_agreed)))
         else:
-            items.append(("Монтаж", _f(est_base)))
-            items.append(("Монтаж+10%", _f(est_val)))
+            items.append(("ЗП монтаж", _f(est_base)))
+            items.append(("ЗП монтаж +10%", _f(_agreed)))
+    # 07.12 (owner): суть работ — комментарий из счёта (не прочерк/пусто)
+    comment = (inv.get("description") or "").strip()
+    if comment and set(comment) - set("-—–_. "):
+        items.append(("Комментарий", comment))
     card_text = format_card_section(
         emoji="🔨",
         title=f"Новый счёт: №{num}",
         items=items,
-        total=_f(est_val) if est_val else None,
+        total=None,
         width=32,
         compact=True,
     ) + "\n\nНажмите «🔨 В Работу» для подтверждения."
 
+    # 07.12: кнопки принятия сразу под карточкой (1-в-1 с карточкой из списка
+    # «🔨 В Работу»), а не только через меню.
+    from aiogram.utils.keyboard import InlineKeyboardBuilder
+    _target = int(round(_price_ok_target(inv)))
+    kb = InlineKeyboardBuilder()
+    kb.button(text=f"🔨 В работу ({_target:,}₽)", callback_data=f"inst_work:price_ok:{invoice_id}")
+    kb.button(text="✏️ Изменить сумму", callback_data=f"inst_work:price_edit:{invoice_id}")
+    kb.adjust(1)
+
     # Уведомление монтажнику
     try:
-        await cb.bot.send_message(installer_uid, card_text)  # type: ignore[union-attr]
+        await cb.bot.send_message(installer_uid, card_text, reply_markup=kb.as_markup())  # type: ignore[union-attr]
         # Отправить вложения
         for a in attachments:
             try:
