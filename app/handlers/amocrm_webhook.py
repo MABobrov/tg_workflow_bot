@@ -252,16 +252,22 @@ def _find_first(node: Any, key: str) -> Any:
 
 
 def _is_outgoing(payload: dict[str, Any]) -> bool:
-    """Исходящее сообщение = ответ сотрудника. amoCRM помечает исходящие
-    событием add_outgoing_message и/или author с типом пользователя."""
-    text = json.dumps(payload, ensure_ascii=False).lower()
-    if "outgoing" in text:
+    """Исходящее сообщение = ответ сотрудника. amoCRM помечает его отдельным
+    событием add_outgoing_message и/или типом сообщения outgoing; у входящих
+    автор — внешний клиент (uuid), поэтому «есть id автора» признаком не является.
+    """
+    event_type = str(payload.get("event_type") or payload.get("type") or "").lower()
+    inner = payload.get("payload")
+    inner = inner if isinstance(inner, dict) else payload
+    msg_type = str(inner.get("type") or inner.get("direction") or "").lower()
+    if "outgoing" in event_type or msg_type == "outgoing":
         return True
-    author = _find_first(payload, "author") or _find_first(payload, "sender")
+    if msg_type == "incoming" or event_type == "add_message":
+        return False
+    author = inner.get("author") or inner.get("sender") or {}
     if isinstance(author, dict):
-        if str(author.get("type") or "").lower() in {"user", "manager", "employee"}:
-            return True
-        if "id" in author and "client_id" not in author:
+        kind = str(author.get("type") or author.get("role") or "").lower()
+        if kind in {"user", "manager", "employee", "internal"}:
             return True
     return False
 
@@ -288,6 +294,13 @@ async def _pipeline_auto_claim(db, payload: dict[str, Any]) -> None:
         return
     author = _find_first(payload, "author") or _find_first(payload, "sender") or {}
     author_id = author.get("id") if isinstance(author, dict) else None
+    try:
+        author_id = int(author_id)
+    except (TypeError, ValueError):
+        # у входящих сообщений author.id — внешний uuid клиента, не сотрудник amoCRM
+        log.info("amoCRM pipeline auto-claim: author %r is not an amo user — skip (amo=%s)",
+                 author_id, amo_lead_id)
+        return
     mapping_raw = await db.get_setting("amo_resp_to_tg")
     if not mapping_raw or not author_id:
         log.info("amoCRM pipeline auto-claim: no author id or mapping — skip (amo=%s)", amo_lead_id)
@@ -297,7 +310,7 @@ async def _pipeline_auto_claim(db, payload: dict[str, Any]) -> None:
         mapping = _json.loads(mapping_raw)
     except (TypeError, ValueError):
         return
-    tg_id = mapping.get(str(int(author_id)))
+    tg_id = mapping.get(str(author_id))
     if not tg_id:
         log.info("amoCRM pipeline auto-claim: author %s not in mapping — skip", author_id)
         return
