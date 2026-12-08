@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Trigger sheets sync manually."""
+"""Trigger sheets sync manually.
+
+Ключ --with-invoices выгружает ещё и счета + лист «экспортОРГ объекты»
+(обычный прогон идёт с sync_invoices=False, и выгрузка объектов остаётся пустой).
+"""
 import asyncio
 import sys
 sys.path.insert(0, "/app")
@@ -43,7 +47,7 @@ async def main():
     result = await export_to_sheets(
         db, sheets,
         include_invoice_cost=True,
-        sync_invoices=False,
+        sync_invoices="--with-invoices" in sys.argv,
         amocrm_user_map=cfg.amocrm_user_map,
         amocrm=amocrm,
     )
