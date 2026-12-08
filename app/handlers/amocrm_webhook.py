@@ -13,7 +13,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from typing import Any
+from urllib.parse import parse_qs
 
 from aiohttp import web
 
@@ -107,6 +109,90 @@ def _parse_event(payload: dict[str, Any]) -> AmoChatEvent | None:
     )
 
 
+def _bracket_dict(flat: dict[str, str]) -> dict[str, Any]:
+    """Плоские ключи вида message[add][0][author][user_id] → вложенный словарь."""
+    root: dict[str, Any] = {}
+    for key, value in flat.items():
+        parts = re.findall(r"[^\[\]]+", key)
+        if not parts:
+            continue
+        node = root
+        for part in parts[:-1]:
+            child = node.get(part)
+            if not isinstance(child, dict):
+                child = {}
+                node[part] = child
+            node = child
+        node[parts[-1]] = value
+    return root
+
+
+def _form_to_payload(text: str) -> dict[str, Any] | None:
+    """Вебхук amoCRM «подписка на события» присылает форму, а не JSON.
+
+    Приводим событие к тому же виду, что и JSON-вебхук:
+    {"event_type": ..., "payload": {...}}.
+    """
+    flat = {k: v[0] for k, v in parse_qs(text, keep_blank_values=True).items()}
+    if not flat:
+        return None
+    tree = _bracket_dict(flat)
+    for name, event_type in (
+        ("outgoing_message", "add_outgoing_message"),
+        ("message", "add_message"),
+    ):
+        block = tree.get(name)
+        if not isinstance(block, dict):
+            continue
+        added = block.get("add")
+        if not isinstance(added, dict):
+            continue
+        item = next((v for v in added.values() if isinstance(v, dict)), None)
+        if not item:
+            continue
+        author = item.get("author") if isinstance(item.get("author"), dict) else {}
+        return {
+            "event_type": event_type,
+            "payload": {
+                "lead_id": item.get("entity_id") or item.get("element_id"),
+                "entity_type": item.get("entity_type") or "",
+                "chat_id": item.get("chat_id") or "",
+                "message_id": item.get("id") or "",
+                "message_type": item.get("message_type") or "",
+                "text": item.get("text") or "",
+                "origin": item.get("origin") or "",
+                # user_id — сотрудник amoCRM (по нему ищем телеграм в amo_resp_to_tg),
+                # id у входящих — внешний идентификатор клиента.
+                "author": {
+                    "id": author.get("user_id") or author.get("id") or "",
+                    "type": author.get("type") or "",
+                    "name": author.get("name") or "",
+                },
+            },
+        }
+    return None
+
+
+def _parse_webhook_body(body_bytes: bytes) -> dict[str, Any] | None:
+    """JSON (Chat API) или форма (подписка на события) → единый вид события."""
+    text = body_bytes.decode("utf-8", "replace").strip()
+    if not text:
+        return None
+    if text[0] in "{[":
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict):
+            return parsed
+        if isinstance(parsed, list):
+            return next((v for v in parsed if isinstance(v, dict)), None)
+        return None
+    if "=" in text:
+        return _form_to_payload(text)
+    return None
+
+
 async def handle_amocrm_pipeline_message_webhook(
     request: web.Request,
     *,
@@ -121,16 +207,20 @@ async def handle_amocrm_pipeline_message_webhook(
     сюда НЕ подключён — Анна не отвечает в чаты Авито.
     """
     body_bytes = await request.read()
-    try:
-        payload = json.loads(body_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        log.warning("amoCRM pipeline messages webhook: bad JSON (len=%d)", len(body_bytes))
-        return web.Response(status=400, text="Bad JSON")
-    if not isinstance(payload, dict):
-        return web.Response(status=400, text="Payload must be a JSON object")
+    payload = _parse_webhook_body(body_bytes)
+    if payload is None:
+        # 200, а не 400: на 400 amoCRM повторяет событие и забивает бота повторами.
+        log.warning("amoCRM pipeline messages webhook: unparseable body (len=%d, ct=%r) — ignored",
+                    len(body_bytes), request.headers.get("Content-Type", ""))
+        return web.json_response({"status": "ignored", "reason": "unparseable"})
 
-    # Первое живое событие логируем целиком — формат amoCRM уточняется по факту.
-    log.info("amoCRM pipeline messages webhook: payload=%s", json.dumps(payload, ensure_ascii=False)[:1500])
+    if _is_outgoing(payload):
+        log.info("amoCRM pipeline messages webhook: outgoing lead=%s author=%s (len=%d)",
+                 _find_first(payload, "lead_id"), (_find_first(payload, "author") or {}).get("id"),
+                 len(body_bytes))
+    else:
+        log.debug("amoCRM pipeline messages webhook: incoming lead=%s — skip",
+                  _find_first(payload, "lead_id"))
 
     async def _process() -> None:
         try:
