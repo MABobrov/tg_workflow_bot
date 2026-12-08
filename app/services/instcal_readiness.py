@@ -87,10 +87,18 @@ async def _installer_recipients(db: Database) -> list[int]:
 
 async def check_instcal_readiness(
     db: Database, notifier: Notifier, integrations: IntegrationHub,
-) -> None:
-    """Один проход детектора: сверка моста с сохранённым состоянием."""
+    *, force: bool = False,
+) -> list[str]:
+    """Один проход детектора: сверка моста с сохранённым состоянием.
+
+    force=True — отправить карточки повторно в тот же день (слово владельца
+    08.12.2026: «отправь Игорю свежие карточки»). Дедуп «раз в сутки» в этом
+    режиме не действует, но внесённые дни монтажа по-прежнему не дёргаем.
+    Возвращает номера счетов, по которым карточка ушла.
+    """
+    sent: list[str] = []
     if not integrations or not integrations.sheets:
-        return
+        return sent
     invoices = await db.list_invoices(limit=200)
     active = [
         i for i in invoices
@@ -98,10 +106,10 @@ async def check_instcal_readiness(
         and not i.get("parent_invoice_id")
     ]
     if not active:
-        return
+        return sent
     recipients = await _installer_recipients(db)
     if not recipients:
-        return
+        return sent
     today = date.today().isoformat()
 
     for inv in active:
@@ -134,15 +142,21 @@ async def check_instcal_readiness(
         if days_set:
             # Дни монтажа уже внесены — не дёргаем Игоря.
             continue
-        if not changed and notified_day == today:
+        if not changed and notified_day == today and not force:
             # Уже отправляли сегодня (дедуп / «Отложить») — до завтра.
             continue
 
         text, kb = _readiness_card(inv, metal, glass)
+        delivered = False
         for uid in recipients:
             ref = await _send_card(notifier, uid, text, kb)
             if ref:
+                delivered = True
                 # Слово владельца 08.12.2026: после выбора дней карточку надо
                 # пометить «✅ Выполнено» — значит, надо знать, где она лежит.
                 await db.add_readiness_card_msg(inv["id"], ref)
         await db.set_readiness_state(inv["id"], metal, glass, today)
+        if delivered:
+            sent.append(num)
+
+    return sent

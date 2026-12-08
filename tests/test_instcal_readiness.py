@@ -185,6 +185,52 @@ async def test_dates_removed_resets_state():
     assert db.readiness_states[77] == ("", "", "")
 
 
+@pytest.mark.asyncio
+async def test_force_sends_same_day_again():
+    """Слово владельца 08.12.2026: свежие карточки можно отправить принудительно."""
+    today = date.today().isoformat()
+    db = FakeDB(
+        [_inv(readiness_metal="2026-12-05", readiness_notified_day=today)],
+        _igor(),
+    )
+    notifier = FakeNotifier()
+    hub = _hub({"26923-1КВ": ("2026-12-05", "")})
+    sent = await check_instcal_readiness(db, notifier, hub, force=True)
+    assert len(notifier.sent) == 1
+    assert sent == ["26923-1КВ"]
+    # новая карточка тоже запоминается — её закроет подтверждение дней
+    assert db.readiness_cards[77] == ["1072734744:101"]
+
+
+@pytest.mark.asyncio
+async def test_force_still_skips_when_days_set():
+    """Даже принудительно не дёргаем счёт, где дни монтажа уже выбраны."""
+    today = date.today().isoformat()
+    db = FakeDB(
+        [_inv(readiness_metal="2026-12-05", readiness_notified_day=today)],
+        _igor(),
+        montazh_days={77: ["2026-12-10"]},
+    )
+    notifier = FakeNotifier()
+    hub = _hub({"26923-1КВ": ("2026-12-05", "")})
+    sent = await check_instcal_readiness(db, notifier, hub, force=True)
+    assert notifier.sent == []
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_no_force_returns_empty_when_deduped():
+    today = date.today().isoformat()
+    db = FakeDB(
+        [_inv(readiness_metal="2026-12-05", readiness_notified_day=today)],
+        _igor(),
+    )
+    notifier = FakeNotifier()
+    hub = _hub({"26923-1КВ": ("2026-12-05", "")})
+    sent = await check_instcal_readiness(db, notifier, hub)
+    assert sent == []
+
+
 class FakeEditBot:
     """Дублёр бота для правки сообщений: пишет, что именно исправлено."""
 
