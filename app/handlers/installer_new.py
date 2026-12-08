@@ -51,7 +51,7 @@ from ..services.integration_hub import IntegrationHub
 from ..services.assignment import resolve_default_assignee
 from ..services.menu_scope import resolve_active_menu_role, resolve_menu_scope
 from ..services.notifier import Notifier
-from ..services.sheets_sync import invoice_export_sort_key
+from ..services.sheets_sync import invoice_export_sort_key, refresh_org_export
 from ..states import (
     AdvanceDistributeSG,
     AdvanceRequestSG,
@@ -2736,6 +2736,14 @@ async def installer_calendar_confirm(
     except Exception as e:
         # дни уже записаны — сбой пометки карточек не должен ломать подтверждение
         log.warning("instcal: close readiness cards failed: %s", e)
+
+    # Слово владельца 08.12.2026: выбранные дни должны появиться в «Органайзере»
+    # отдела продаж сразу — обновляем выгрузку, не дожидаясь синхронизации 09:00.
+    if integrations and integrations.sheets:
+        try:
+            await refresh_org_export(db, integrations.sheets)
+        except Exception as e:
+            log.warning("instcal: refresh org export failed: %s", e)
     await state.update_data(
         instcal_map=None, instcal_nums=None, instcal_objs=None, instcal_pick=None,
     )

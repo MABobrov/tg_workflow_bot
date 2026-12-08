@@ -12,7 +12,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.db import Database
-from app.services.sheets_sync import _export_org_objects
+from app.services.sheets_sync import _export_org_objects, refresh_org_export
 
 MGR_TG_ID = 700_333
 
@@ -144,6 +144,64 @@ def test_org_export_skips_children_and_empty_dates(tmp_path) -> None:
             assert row[7] == "" and row[8] == "", row      # металл пусто
             assert row[11] == "" and row[12] == "", row    # стекло пусто
             assert row[15] == "", row                      # монтаж не назначен
+        finally:
+            await db.close()
+    asyncio.run(scenario())
+
+
+INST_TG_ID = 1072734744
+
+
+class _CountingStubSheets(_StubSheets):
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    async def upsert_org_export(self, rows: list[list[Any]]) -> int:
+        self.calls += 1
+        return await super().upsert_org_export(rows)
+
+
+def test_refresh_org_export_puts_montazh_days(tmp_path) -> None:
+    """Слово владельца 08.12.2026: немедленное обновление выгрузки после выбора
+    дней — дни монтажа и монтажник попадают в строку счёта без полного синка."""
+    async def scenario() -> None:
+        db = await _mk_db(tmp_path)
+        try:
+            await db.upsert_user(INST_TG_ID, "Bykanov", "Игорь Быканов")
+            await db.set_user_role(INST_TG_ID, "installer")
+            inv_id = await db.create_invoice(
+                invoice_number="26923-1КВ",
+                project_id=None,
+                created_by=MGR_TG_ID,
+                creator_role="manager_npn",
+                amount=999_000.0,
+                object_address="Москва, 1-я Тверская-Ямская 2",
+            )
+            await db.update_invoice(inv_id, assigned_to=INST_TG_ID)
+            await db.set_montazh_days(inv_id, ["2026-12-11"])
+
+            sheets = _CountingStubSheets()
+            count = await refresh_org_export(db, sheets)
+            assert count == 1, count
+            row = sheets.rows[0]
+            assert row[0] == "26923-1КВ", row
+            assert row[16] == "@Bykanov", row       # Q монтажник
+            assert row[25] == "11.12.2026", row     # Z дни монтажа
+        finally:
+            await db.close()
+    asyncio.run(scenario())
+
+
+def test_refresh_org_export_never_wipes_sheet_on_empty_db(tmp_path) -> None:
+    """Пустая база не должна стирать лист: перезапись пустым списком — это чистка."""
+    async def scenario() -> None:
+        db = await _mk_db(tmp_path)
+        try:
+            sheets = _CountingStubSheets()
+            count = await refresh_org_export(db, sheets)
+            assert count == 0, count
+            assert sheets.calls == 0, sheets.calls
         finally:
             await db.close()
     asyncio.run(scenario())
