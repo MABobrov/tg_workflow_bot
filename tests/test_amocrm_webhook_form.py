@@ -69,3 +69,42 @@ def test_garbage_returns_none():
     assert _parse_webhook_body(b"") is None
     assert _parse_webhook_body(b"not json and not form") is None
     assert _parse_webhook_body(b"{}") == {}
+
+
+class _FakeDb:
+    """Подставная база: заявка не закреплена, сотрудник 9720106 = tg 1795684120."""
+
+    def __init__(self):
+        self.claimed = []
+
+    async def get_lead_by_amo_id(self, amo_id):
+        return {"id": 2057, "amo_lead_id": amo_id, "claimed_by": None}
+
+    async def get_setting(self, key):
+        return json.dumps({"9720106": 1795684120}) if key == "amo_resp_to_tg" else None
+
+    async def claim_lead(self, lead_id, tg_id):
+        self.claimed.append((lead_id, tg_id))
+        return True
+
+
+def test_outgoing_message_claims_lead():
+    import asyncio
+
+    from app.handlers.amocrm_webhook import _pipeline_auto_claim
+
+    payload = _parse_webhook_body(OUTGOING_FORM.encode())
+    db = _FakeDb()
+    asyncio.run(_pipeline_auto_claim(db, payload))
+    assert db.claimed == [(2057, 1795684120)]
+
+
+def test_incoming_message_does_not_claim():
+    import asyncio
+
+    from app.handlers.amocrm_webhook import _pipeline_auto_claim
+
+    payload = _parse_webhook_body(INCOMING_FORM.encode())
+    db = _FakeDb()
+    asyncio.run(_pipeline_auto_claim(db, payload))
+    assert db.claimed == []
