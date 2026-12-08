@@ -4,6 +4,10 @@
 ручная кнопка любой роли); появление/изменение дат → карточка с «Отложить»
 и «Внести дату монтажа»; дедуп — раз в сутки, пока дни монтажа не внесены;
 дни внесены → не дёргаем; даты сняты → сброс состояния.
+
+Слово владельца 08.12.2026: после выбора дней монтажа карточка помечается
+«✅ Выполнено» и теряет кнопки. Для этого бот запоминает, где лежит карточка
+(«chat_id:message_id»), а подтверждение календаря её закрывает.
 """
 
 from __future__ import annotations
@@ -13,7 +17,27 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.handlers.installer_new import _close_readiness_cards
 from app.services.instcal_readiness import check_instcal_readiness
+
+
+class FakeBot:
+    """Дублёр бота: на отправку отдаёт message_id, как настоящий Telegram."""
+
+    def __init__(self, sent):
+        self.sent = sent
+        self._next_id = 100
+
+    async def send_message(self, chat_id, text, reply_markup=None, disable_web_page_preview=True):
+        self.sent.append((chat_id, text))
+        self._next_id += 1
+        return SimpleNamespace(message_id=self._next_id)
+
+
+class FakeNotifier:
+    def __init__(self):
+        self.sent: list[tuple[int, str]] = []
+        self.bot = FakeBot(self.sent)
 
 
 class FakeDB:
@@ -22,6 +46,7 @@ class FakeDB:
         self.users = users
         self.montazh_days = montazh_days or {}
         self.readiness_states: dict[int, tuple[str, str, str]] = {}
+        self.readiness_cards: dict[int, list[str]] = {}
 
     async def list_invoices(self, limit=50, **kwargs):
         return self.invoices
@@ -35,13 +60,8 @@ class FakeDB:
     async def set_readiness_state(self, invoice_id, metal, glass, notified_day):
         self.readiness_states[invoice_id] = (metal, glass, notified_day)
 
-
-class FakeNotifier:
-    def __init__(self):
-        self.sent: list[tuple[int, str]] = []
-
-    async def safe_send(self, uid, text, reply_markup=None):
-        self.sent.append((uid, text))
+    async def add_readiness_card_msg(self, invoice_id, ref):
+        self.readiness_cards.setdefault(invoice_id, []).append(ref)
 
 
 class FakeSheets:
@@ -87,6 +107,16 @@ async def test_new_metal_date_sends_card():
     assert "26923-1КВ" in text
     assert "2026-12-05" in text
     assert db.readiness_states[77][0] == "2026-12-05"
+
+
+@pytest.mark.asyncio
+async def test_card_message_id_saved_for_closing():
+    """Карточку надо будет пометить выполненной — значит, помним, где она лежит."""
+    db = FakeDB([_inv()], _igor())
+    notifier = FakeNotifier()
+    hub = _hub({"26923-1КВ": ("2026-12-05", "")})
+    await check_instcal_readiness(db, notifier, hub)
+    assert db.readiness_cards[77] == ["1072734744:101"]
 
 
 @pytest.mark.asyncio
@@ -153,3 +183,68 @@ async def test_dates_removed_resets_state():
     await check_instcal_readiness(db, notifier, hub)
     assert notifier.sent == []
     assert db.readiness_states[77] == ("", "", "")
+
+
+class FakeEditBot:
+    """Дублёр бота для правки сообщений: пишет, что именно исправлено."""
+
+    def __init__(self, fail=False):
+        self.edited: list[tuple[int, int, str]] = []
+        self.fail = fail
+
+    async def edit_message_text(self, chat_id, message_id, text):
+        if self.fail:
+            raise RuntimeError("message is not modified")
+        self.edited.append((chat_id, message_id, text))
+
+
+class FakeCloseDB:
+    def __init__(self, refs):
+        self.refs = dict(refs)
+        self.cleared: list[int] = []
+
+    async def get_readiness_card_msgs(self, invoice_id):
+        return list(self.refs.get(invoice_id, []))
+
+    async def clear_readiness_card_msgs(self, invoice_id):
+        self.cleared.append(invoice_id)
+        self.refs[invoice_id] = []
+
+
+def _objs():
+    return [{"id": 77, "invoice_number": "26923-1КВ", "address": "Москва, ул. Долгорудная"}]
+
+
+@pytest.mark.asyncio
+async def test_confirm_marks_card_done_and_drops_buttons():
+    db = FakeCloseDB({77: ["1072734744:555"]})
+    bot = FakeEditBot()
+    notifier = SimpleNamespace(bot=bot)
+    await _close_readiness_cards(db, notifier, _objs(), {"2026-12-11": [77]})
+    assert len(bot.edited) == 1
+    chat_id, msg_id, text = bot.edited[0]
+    assert (chat_id, msg_id) == (1072734744, 555)
+    assert "Выполнено" in text
+    assert "11.12.2026" in text
+    assert "26923-1КВ" in text
+    assert db.cleared == [77]
+
+
+@pytest.mark.asyncio
+async def test_confirm_closes_every_card_of_invoice():
+    """Промежуточные карточки (в т.ч. «Отложено») тоже закрываются."""
+    db = FakeCloseDB({77: ["1072734744:555", "1072734744:600"]})
+    bot = FakeEditBot()
+    await _close_readiness_cards(db, SimpleNamespace(bot=bot), _objs(), {"2026-12-11": [77]})
+    assert [m for _, m, _ in bot.edited] == [555, 600]
+    assert db.cleared == [77]
+
+
+@pytest.mark.asyncio
+async def test_confirm_survives_broken_card():
+    """Сбой пометки не отменяет уже записанные дни и не роняет подтверждение."""
+    db = FakeCloseDB({77: ["1072734744:555"]})
+    await _close_readiness_cards(
+        db, SimpleNamespace(bot=FakeEditBot(fail=True)), _objs(), {"2026-12-11": [77]},
+    )
+    assert db.cleared == [77]

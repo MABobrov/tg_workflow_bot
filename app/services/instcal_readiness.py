@@ -53,6 +53,26 @@ def _readiness_card(inv: dict, metal: str, glass: str) -> tuple[str, InlineKeybo
     return text, b
 
 
+async def _send_card(
+    notifier: Notifier, uid: int, text: str, kb: InlineKeyboardBuilder,
+) -> str | None:
+    """Отправить карточку и вернуть «chat_id:message_id» (None — не дошло).
+
+    safe_send отдаёт только «дошло / нет» и теряет id сообщения, а он нужен,
+    чтобы потом пометить карточку выполненной. Поэтому прямой вызов бота: сбой
+    одной карточки не должен ронять проход детектора.
+    """
+    try:
+        msg = await notifier.bot.send_message(
+            chat_id=uid, text=text, reply_markup=kb.as_markup(),
+            disable_web_page_preview=True,
+        )
+        return f"{uid}:{msg.message_id}"
+    except Exception as e:
+        log.warning("instcal readiness: send to %s failed: %s", uid, e)
+        return None
+
+
 async def _installer_recipients(db: Database) -> list[int]:
     """Активные пользователи-монтажники (Игорь)."""
     out: list[int] = []
@@ -120,8 +140,9 @@ async def check_instcal_readiness(
 
         text, kb = _readiness_card(inv, metal, glass)
         for uid in recipients:
-            try:
-                await notifier.safe_send(uid, text, reply_markup=kb.as_markup())
-            except Exception as e:
-                log.warning("instcal readiness: send to %s failed: %s", uid, e)
+            ref = await _send_card(notifier, uid, text, kb)
+            if ref:
+                # Слово владельца 08.12.2026: после выбора дней карточку надо
+                # пометить «✅ Выполнено» — значит, надо знать, где она лежит.
+                await db.add_readiness_card_msg(inv["id"], ref)
         await db.set_readiness_state(inv["id"], metal, glass, today)

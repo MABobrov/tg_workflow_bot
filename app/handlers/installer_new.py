@@ -2626,6 +2626,42 @@ async def _instcal_notify(
             log.warning("instcal notify: send to %s failed: %s", uid, e)
 
 
+async def _close_readiness_cards(
+    db: Database, notifier: Notifier, objs: list[dict], day_map: dict[str, list[int]],
+) -> None:
+    """Слово владельца 08.12.2026: после выбора дней монтажа карточка
+    «🔩 Материалы готовы» помечается «✅ Выполнено» и кнопки убираются —
+    задача снята. Сбой пометки не отменяет уже записанные дни."""
+    for o in objs:
+        oid = o["id"]
+        refs = await db.get_readiness_card_msgs(oid)
+        if not refs:
+            continue
+        days = sorted(iso for iso, ids in day_map.items() if oid in ids)
+        days_view = ", ".join(
+            date.fromisoformat(x).strftime("%d.%m.%Y") for x in days
+        ) or "—"
+        screen = format_card_section(
+            emoji="✅", title="Выполнено: дни монтажа выбраны",
+            items=[
+                ("📄 Счёт", (o.get("invoice_number") or "").strip() or str(oid)),
+                ("📍 Адрес", (o.get("address") or "").strip()[:36] or "—"),
+                ("🗓 Дни", days_view),
+            ],
+            total="Задача снята",
+            total_label="Статус",
+        )
+        for ref in refs:
+            try:
+                chat_s, msg_s = ref.split(":", 1)
+                await notifier.bot.edit_message_text(
+                    chat_id=int(chat_s), message_id=int(msg_s), text=screen,
+                )
+            except Exception as e:
+                log.warning("instcal: close readiness card %s failed: %s", ref, e)
+        await db.clear_readiness_card_msgs(oid)
+
+
 @router.callback_query(F.data == "instcal:confirm")
 async def installer_calendar_confirm(
     cb: CallbackQuery, db: Database, state: FSMContext,
@@ -2695,6 +2731,7 @@ async def installer_calendar_confirm(
         except Exception:
             await cb.message.answer(screen)  # type: ignore[union-attr]
     await _instcal_notify(notifier, db, cb.from_user.id, objs, day_map, nums)
+    await _close_readiness_cards(db, notifier, objs, day_map)
     await state.update_data(
         instcal_map=None, instcal_nums=None, instcal_objs=None, instcal_pick=None,
     )

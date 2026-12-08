@@ -851,6 +851,10 @@ class Database:
             ("invoices", "readiness_metal", "TEXT"),
             ("invoices", "readiness_glass", "TEXT"),
             ("invoices", "readiness_notified_day", "TEXT"),
+            # Слово владельца 08.12.2026: после выбора дней монтажа карточка
+            # «Материалы готовы» помечается «✅ Выполнено» и теряет кнопки —
+            # поэтому запоминаем, где она лежит (JSON «chat_id:message_id»).
+            ("invoices", "readiness_card_msg", "TEXT"),
             # Метка монт. группы 2 (Наёмники) хранится в переназначенном edo_task_id
             # (уже есть в CREATE TABLE) — отдельный столбец montazh_group не заводим.
             ("users", "zp_init_done", "INTEGER DEFAULT 0"),
@@ -4243,6 +4247,47 @@ class Database:
             "UPDATE invoices SET readiness_metal = ?, readiness_glass = ?, "
             "readiness_notified_day = ?, updated_at = ? WHERE id = ?",
             (metal, glass, notified_day, now, invoice_id),
+        )
+        await self.conn.commit()
+
+    async def add_readiness_card_msg(self, invoice_id: int, ref: str) -> None:
+        """№347: запомнить карточку «Материалы готовы» («chat_id:message_id»)."""
+        cur = await self.conn.execute(
+            "SELECT readiness_card_msg FROM invoices WHERE id = ?", (invoice_id,),
+        )
+        row = await cur.fetchone()
+        refs: list[str] = []
+        if row and row["readiness_card_msg"]:
+            try:
+                refs = [str(x) for x in json.loads(row["readiness_card_msg"])]
+            except (TypeError, ValueError):
+                refs = []
+        if ref and ref not in refs:
+            refs.append(ref)
+        await self.conn.execute(
+            "UPDATE invoices SET readiness_card_msg = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(refs[-30:], ensure_ascii=False), to_iso(utcnow()), invoice_id),
+        )
+        await self.conn.commit()
+
+    async def get_readiness_card_msgs(self, invoice_id: int) -> list[str]:
+        """№347: где лежат непомеченные карточки готовности этого счёта."""
+        cur = await self.conn.execute(
+            "SELECT readiness_card_msg FROM invoices WHERE id = ?", (invoice_id,),
+        )
+        row = await cur.fetchone()
+        if not row or not row["readiness_card_msg"]:
+            return []
+        try:
+            return [str(x) for x in json.loads(row["readiness_card_msg"]) if str(x)]
+        except (TypeError, ValueError):
+            return []
+
+    async def clear_readiness_card_msgs(self, invoice_id: int) -> None:
+        """№347: карточки помечены «✅ Выполнено» — ссылки больше не нужны."""
+        await self.conn.execute(
+            "UPDATE invoices SET readiness_card_msg = '', updated_at = ? WHERE id = ?",
+            (to_iso(utcnow()), invoice_id),
         )
         await self.conn.commit()
 
