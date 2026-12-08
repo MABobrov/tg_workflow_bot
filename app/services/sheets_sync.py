@@ -507,6 +507,15 @@ async def _export_org_objects(
             (_fmt_date(p.get("payment_date") or p.get("created_at")) for p in glass_pays
              if _fmt_date(p.get("payment_date") or p.get("created_at"))), "",
         )
+        # Доп. материалы (тонировка, жалюзи, ЛДСП, ГКЛ): оплаты extra_mat.
+        # Слово владельца 08.12.2026 — готовность считается от даты оплаты счёта,
+        # как у металла и стекла (3 рабочих дня — в таблице «Орг.Объекты»).
+        extra_pays = [p for p in payments if (p.get("material_type") or "") == "extra_mat"]
+        extra_sum = sum(float(p.get("amount") or 0) for p in extra_pays)
+        extra_date = next(
+            (_fmt_date(p.get("payment_date") or p.get("created_at")) for p in extra_pays
+             if _fmt_date(p.get("payment_date") or p.get("created_at"))), "",
+        )
 
         installer_label = ""
         _inst = invoice.get("_installer_id") or invoice.get("assigned_to")
@@ -560,6 +569,32 @@ async def _export_org_objects(
             # Игорь») исключает invoice_ok/invoice_end («Счёт ОК» у монтажника)
             str(invoice.get("montazh_stage") or ""),
             days_label,
+            extra_sum or "",
+            extra_date,
         ])
 
     return await sheets.upsert_org_export(rows)
+
+
+async def refresh_org_export(db: Database, sheets: GoogleSheetsService) -> int:
+    """Точечно переписать «экспортОРГ объекты» из БД — без полной синхронизации.
+
+    Слово владельца 08.12.2026: после подтверждения дней монтажа отдел продаж
+    видит выбранные дни сразу, а не только после утренней синхронизации (09:00).
+    Менеджер и карточка затрат выгрузке не нужны — она берёт счёт, оплаты,
+    стадию и дни монтажа; монтажник подтягивается так же, как в полном синке.
+    """
+    invoices = sorted(await db.list_invoices(limit=10000), key=invoice_export_sort_key)
+    if not invoices:
+        # перезапись листа пустым списком стёрла бы его — не трогаем
+        log.warning("refresh_org_export: в базе нет счетов — лист не трогаю")
+        return 0
+    items: list[tuple[dict[str, Any], str, dict[str, Any] | None]] = []
+    for invoice in invoices:
+        try:
+            invoice["_installer_id"] = await db.get_installer_id_for_invoice(int(invoice["id"]))
+        except Exception:
+            log.debug("installer id failed for invoice %s", invoice.get("id"), exc_info=True)
+            invoice["_installer_id"] = None
+        items.append((invoice, "", None))
+    return await _export_org_objects(db, sheets, items)

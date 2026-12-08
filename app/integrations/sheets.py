@@ -2136,6 +2136,10 @@ class GoogleSheetsService:
         "Статус (авто)",             # X
         "Стадия монтажа",            # Y — montazh_stage (№409: график исключает «Счёт ОК»)
         "Дни монтажа",               # Z — montazh_days_json: дни, выбранные монтажником
+        # слово владельца 08.12.2026: доп. материалы (тонировка, жалюзи,
+        # ЛДСП, ГКЛ) — отдельной парой «счёт / дата оплаты», как металл и стекло
+        "Счёт доп.мат",              # AA — Σ оплат с material_type = extra_mat
+        "Дата опл. доп.мат",         # AB — payment_date первого платежа extra_mat
     ]
 
     async def upsert_org_export(self, rows: list[list[Any]]) -> int:
