@@ -2135,6 +2135,7 @@ class GoogleSheetsService:
         "Логистика факт",            # W
         "Статус (авто)",             # X
         "Стадия монтажа",            # Y — montazh_stage (№409: график исключает «Счёт ОК»)
+        "Дни монтажа",               # Z — montazh_days_json: дни, выбранные монтажником
     ]
 
     async def upsert_org_export(self, rows: list[list[Any]]) -> int:

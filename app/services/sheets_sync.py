@@ -518,6 +518,17 @@ async def _export_org_objects(
             except Exception:
                 installer_label = ""
 
+        # Дни монтажа, выбранные монтажником в календаре бота (БД: montazh_days_json).
+        # Отделу продаж нужен сам день, а не момент назначения счёта (montazh_assigned_at).
+        try:
+            _days = await db.get_montazh_days(inv_id)
+        except Exception:
+            log.debug("montazh days failed for %s", inv_id, exc_info=True)
+            _days = []
+        days_label = ", ".join(
+            f"{str(d)[8:10]}.{str(d)[5:7]}.{str(d)[0:4]}" for d in _days if len(str(d)) == 10
+        )
+
         rows.append([
             str(invoice.get("invoice_number") or ""),
             str(invoice.get("client_name") or invoice.get("client_contact") or ""),
@@ -548,6 +559,7 @@ async def _export_org_objects(
             # №409 (owner 01.12): стадия монтажа — график монтажей («Органайзер
             # Игорь») исключает invoice_ok/invoice_end («Счёт ОК» у монтажника)
             str(invoice.get("montazh_stage") or ""),
+            days_label,
         ])
 
     return await sheets.upsert_org_export(rows)
