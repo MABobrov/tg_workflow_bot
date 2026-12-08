@@ -2731,7 +2731,11 @@ async def installer_calendar_confirm(
         except Exception:
             await cb.message.answer(screen)  # type: ignore[union-attr]
     await _instcal_notify(notifier, db, cb.from_user.id, objs, day_map, nums)
-    await _close_readiness_cards(db, notifier, objs, day_map)
+    try:
+        await _close_readiness_cards(db, notifier, objs, day_map)
+    except Exception as e:
+        # дни уже записаны — сбой пометки карточек не должен ломать подтверждение
+        log.warning("instcal: close readiness cards failed: %s", e)
     await state.update_data(
         instcal_map=None, instcal_nums=None, instcal_objs=None, instcal_pick=None,
     )
