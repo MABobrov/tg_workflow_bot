@@ -278,6 +278,41 @@ def _call_only_kb(lead_id: int) -> Any:
     return b.as_markup()
 
 
+def _redistribute_kb(lead_id: int) -> Any:
+    """Карточка распределённой заявки: перераспределить другому сотруднику."""
+    b = InlineKeyboardBuilder()
+    b.button(
+        text="🔄 Перераспределить",
+        callback_data=LeadCardCb(lead_id=lead_id, action="redist").pack(),
+    )
+    b.adjust(1)
+    return b.as_markup()
+
+
+def _assignee_kb(lead_id: int) -> Any:
+    """Карточка сотрудника, которому отдали заявку: Взять или Отказ."""
+    b = InlineKeyboardBuilder()
+    b.button(
+        text="✅ Взять",
+        callback_data=LeadCardCb(lead_id=lead_id, action="accept").pack(),
+    )
+    b.button(
+        text="❌ Отказ",
+        callback_data=LeadCardCb(lead_id=lead_id, action="reject").pack(),
+    )
+    b.adjust(2)
+    return b.as_markup()
+
+
+def _lead_card_state_kb(lead_row: dict[str, Any]) -> Any:
+    """Клавиатура по состоянию заявки: свободная — позвонить/расчёт,
+    распределённая — только «Перераспределить» (без возврата старых кнопок)."""
+    lead_id = int(lead_row["id"])
+    if lead_row.get("claimed_by"):
+        return _redistribute_kb(lead_id)
+    return _lead_card_kb(lead_id)
+
+
 SOURCE_OPTIONS = {
     "avito": "Авито",
     "avito2": "Авито 2",
@@ -552,6 +587,8 @@ async def _publish_lead(
     """Send lead card with the two action buttons to the work chat."""
     if not notifier.workchat_events_enabled:
         return
+    if lead_row.get("deleted_at"):
+        return
 
     # Слово владельца 01.12: объединение в одну карточку — карточка
     # сделки-болванки («Сделка #N» рядом с настоящим Авито-лидом) не публикуется.
@@ -578,8 +615,10 @@ async def _publish_lead(
 
     # Слово владельца 01.12: шапка карточки несёт источник — «Лид с Авито» /
     # «Лид с Сайта — форма» (без перекрытия «Новый лид»).
-    text = _lead_card_text(lead_row, emoji="🔔")
-    kb = _lead_card_kb(int(lead_row["id"]))
+    text = _lead_card_text(
+        lead_row, emoji="🔔", claimer_name=await _claimer_label(db, lead_row),
+    )
+    kb = _lead_card_state_kb(lead_row)
 
     if not notifier.work_chat_id:
         log.warning("Cannot publish lead %s: no work_chat_id", lead_row["id"])
@@ -616,6 +655,8 @@ async def _update_published_card(
     """
     if not notifier.workchat_events_enabled or not notifier.work_chat_id:
         return
+    if lead_row.get("deleted_at"):
+        return
     msg_id = lead_row.get("workchat_message_id")
     if not msg_id:
         return
@@ -626,7 +667,7 @@ async def _update_published_card(
             text=_lead_card_text(
                 lead_row, emoji="🔔", claimer_name=await _claimer_label(db, lead_row),
             ),
-            reply_markup=_lead_card_kb(int(lead_row["id"])),
+            reply_markup=_lead_card_state_kb(lead_row),
             disable_web_page_preview=True,
         )
         log.info("Updated published lead card %s (amo=%s)",
@@ -648,8 +689,10 @@ async def _escalate_lead(
     Обоим уходит одна и та же карточка с двумя кнопками: «Позвонить» и
     «Лид на расчет» (взять себе или передать менеджеру).
     """
+    if lead_row.get("deleted_at"):
+        return
     card = _lead_card_text(lead_row)
-    kb = _lead_card_kb(int(lead_row["id"]))
+    kb = _lead_card_state_kb(lead_row)
 
     for role in (Role.RP, Role.GD):
         for u in await db.find_users_by_role(role, limit=10):
@@ -684,13 +727,26 @@ async def _notify_roles_lead(
 ) -> None:
     """07.12, слово владельца: карточка лида приходит РП и ГД СРАЗУ при
     заявке; вторая-напоминание — через 15 минут, если лид не взят."""
+    try:
+        fresh = await db.get_lead(int(lead_row["id"]))
+        if fresh:
+            lead_row = fresh
+    except (KeyError, TypeError, ValueError):
+        pass
+    if (
+        lead_row.get("deleted_at")
+        or lead_row.get("claimed_by")
+        or lead_row.get("roles_notified")
+    ):
+        return
     card = _lead_card_text(
         lead_row, emoji="🔔", claimer_name=await _claimer_label(db, lead_row),
     )
-    kb = _lead_card_kb(int(lead_row["id"]))
+    kb = _lead_card_state_kb(lead_row)
     for role in (Role.RP, Role.GD):
         for u in await db.find_users_by_role(role, limit=10):
             await notifier.safe_send(u.telegram_id, card, reply_markup=kb)
+    await db.mark_lead_roles_notified(int(lead_row["id"]))
     log.info("Lead %s (amo=%s): card sent to RP/GD immediately",
              lead_row["id"], lead_row.get("amo_lead_id"))
 
@@ -699,34 +755,38 @@ async def _sync_claim_from_responsible(
     db: Database,
     lead_row: dict[str, Any],
     prev_resp: int | None,
-) -> None:
+) -> bool:
     """07.12, слово владельца: смена ответственного в amoCRM = заявка взята
     сотрудником. Бот отмечает заявку взятой — статистика «взято/не взято» и
     напоминание 15 минут показывают верную информацию. Работает ТОЛЬКО при
     смене (у новых заявок ответственный стоит по умолчанию — это не взятие)."""
     try:
+        if lead_row.get("deleted_at"):
+            return False
         new_resp = lead_row.get("responsible_user_id")
         if not new_resp or prev_resp is None or int(prev_resp) == int(new_resp):
-            return
+            return False
         if lead_row.get("claimed_by"):
-            return
+            return False
         mapping = await db.get_setting("amo_resp_to_tg")
         if not mapping:
-            return
+            return False
         import json as _json
         try:
             m = _json.loads(mapping)
         except (TypeError, ValueError):
-            return
+            return False
         tg_id = m.get(str(int(new_resp)))
         if not tg_id:
-            return
+            return False
         ok = await db.claim_lead(int(lead_row["id"]), int(tg_id))
         if ok:
             log.info("Lead %s (amo=%s): claimed via amo responsible %s -> tg %s",
                      lead_row["id"], lead_row.get("amo_lead_id"), new_resp, tg_id)
+        return bool(ok)
     except Exception:
         log.exception("Failed to sync claim from amo responsible")
+        return False
 
 
 async def _extract_contact_info(
@@ -972,6 +1032,8 @@ async def _sync_lead_statuses(
             local_lead = await db.get_lead_by_amo_id(amo_id)
             if local_lead is None:
                 continue
+            if local_lead.get("deleted_at"):
+                continue
             prev_resp = local_lead.get("responsible_user_id")
 
             # Update status if changed
@@ -1013,7 +1075,8 @@ async def _sync_lead_statuses(
             if remote_status is not None and int(remote_status) not in TERMINAL_STATUS_IDS:
                 fresh_row = await db.get_lead_by_amo_id(amo_id)
                 if fresh_row:
-                    await _sync_claim_from_responsible(db, fresh_row, prev_resp)
+                    if await _sync_claim_from_responsible(db, fresh_row, prev_resp):
+                        changed = True
 
             if changed:
                 await db.mark_sheet_dirty("leads", True)

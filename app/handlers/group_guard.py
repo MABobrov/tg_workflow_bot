@@ -16,7 +16,7 @@ router = Router()
 router.message.filter(F.chat.type.in_({"group", "supergroup"}))
 router.callback_query.filter(F.message.chat.type.in_({"group", "supergroup"}))
 
-_ALLOWED_GROUP_CALLBACK_PREFIXES = ("lead:", "leadassign:", "reply_to_gd:", "task:")
+_ALLOWED_GROUP_CALLBACK_PREFIXES = ("lead:", "leadassign:", "leadcard:", "reply_to_gd:", "task:")
 
 
 @router.message(F.text)

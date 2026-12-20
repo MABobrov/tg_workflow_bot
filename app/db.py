@@ -958,6 +958,10 @@ class Database:
             # («Сделка #N»/«Клиент») рядом с настоящим Авито-лидом — карточка
             # не публикуется/удаляется, лид помечается слитым с настоящим.
             ("leads", "avito_stub_merged", "INTEGER DEFAULT 0"),
+            # Карточка лида: РП/ГД уже получили первичную карточку (защита от дубля
+            # при одновременном вебхуке и поллере); удаление заявки кнопкой «Удалить».
+            ("leads", "roles_notified", "INTEGER DEFAULT 0"),
+            ("leads", "deleted_at", "TEXT"),
             # Сверка с таблицей РП «Импорт ОП»: источник+менеджер (РП главнее для сматченных)
             ("leads", "rp_source", "TEXT"),
             ("leads", "rp_manager", "TEXT"),
@@ -5387,6 +5391,44 @@ class Database:
         )
         await self.conn.commit()
 
+    async def mark_lead_roles_notified(self, lead_id: int) -> None:
+        """Отметить, что первичная карточка РП/ГД уже отправлена (без дубля)."""
+        now = to_iso(utcnow())
+        await self.conn.execute(
+            "UPDATE leads SET roles_notified = 1, updated_at = ? WHERE id = ?",
+            (now, lead_id),
+        )
+        await self.conn.commit()
+
+    async def mark_lead_deleted(self, lead_id: int) -> None:
+        """Удалить заявку из бота кнопкой «Удалить» (реклама/мусор)."""
+        now = to_iso(utcnow())
+        await self.conn.execute(
+            "UPDATE leads SET deleted_at = ?, claimed_by = NULL, claimed_at = NULL, "
+            "updated_at = ? WHERE id = ?",
+            (now, now, lead_id),
+        )
+        await self.conn.commit()
+
+    async def reject_open_lead_tasks(
+        self, lead_id: int, assigned_to: int | None = None,
+    ) -> int:
+        """Закрыть (rejected) открытые задачи по заявке — при отказе/удалении."""
+        now = to_iso(utcnow())
+        sql = (
+            "UPDATE tasks SET status = 'rejected', updated_at = ? "
+            "WHERE status IN ('open', 'in_progress') "
+            "AND type IN ('assign_lead', 'lead_to_project', 'gd_task') "
+            "AND json_extract(payload_json, '$.lead_row_id') = ?"
+        )
+        params: list[Any] = [now, int(lead_id)]
+        if assigned_to is not None:
+            sql += " AND assigned_to = ?"
+            params.append(int(assigned_to))
+        cur = await self.conn.execute(sql, params)
+        await self.conn.commit()
+        return cur.rowcount
+
     async def set_lead_workchat_msg(self, lead_id: int, message_id: int) -> None:
         now = to_iso(utcnow())
         await self.conn.execute(
@@ -5463,6 +5505,7 @@ class Database:
             """
             SELECT * FROM leads
             WHERE workchat_message_id IS NOT NULL AND created_at >= ?
+              AND deleted_at IS NULL
             ORDER BY amo_lead_id DESC LIMIT 100
             """,
             (since,),
@@ -5621,14 +5664,14 @@ class Database:
             cur = await self.conn.execute(
                 """
                 SELECT * FROM leads
-                WHERE claimed_by IS NULL AND created_at <= ?
+                WHERE claimed_by IS NULL AND deleted_at IS NULL AND created_at <= ?
                 ORDER BY created_at ASC
                 """,
                 (older_than_iso,),
             )
         else:
             cur = await self.conn.execute(
-                "SELECT * FROM leads WHERE claimed_by IS NULL ORDER BY created_at ASC"
+                "SELECT * FROM leads WHERE claimed_by IS NULL AND deleted_at IS NULL ORDER BY created_at ASC"
             )
         rows = await cur.fetchall()
         return [dict(r) for r in rows]
@@ -5643,6 +5686,7 @@ class Database:
             f"""
             SELECT * FROM leads
             WHERE workchat_message_id IS NULL AND avito_stub_merged = 0
+              AND deleted_at IS NULL
               AND claimed_by IS NULL AND created_at >= ? AND status_id IN ({placeholders})
             ORDER BY created_at ASC LIMIT ?
             """,
@@ -5662,7 +5706,7 @@ class Database:
             cur = await self.conn.execute(
                 f"""
                 SELECT * FROM leads
-                WHERE claimed_by IS NULL AND escalated = 0
+                WHERE claimed_by IS NULL AND deleted_at IS NULL AND escalated = 0
                   AND created_at <= ? AND status_id IN ({placeholders})
                 ORDER BY created_at ASC
                 """,
@@ -5672,7 +5716,7 @@ class Database:
             cur = await self.conn.execute(
                 """
                 SELECT * FROM leads
-                WHERE claimed_by IS NULL AND escalated = 0 AND created_at <= ?
+                WHERE claimed_by IS NULL AND deleted_at IS NULL AND escalated = 0 AND created_at <= ?
                 ORDER BY created_at ASC
                 """,
                 (older_than_iso,),

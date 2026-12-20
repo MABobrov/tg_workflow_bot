@@ -46,10 +46,10 @@ class LeadSourceCb(CallbackData, prefix="leadsrc"):
 
 
 class LeadCardCb(CallbackData, prefix="leadcard"):
-    """Кнопки карточки лида: позвонить, лид на расчет, выбор канала/абонента."""
+    """Кнопки карточки лида: позвонить, лид на расчет, выбор канала/сотрудника."""
     lead_id: int
-    action: str  # call|calc|chan|assign|card
-    target: str = ""  # chan: phone|tg|wa|max ; assign: gd|rp|kv|kia
+    action: str  # call|calc|chan|assign|redist|accept|reject|delete|card
+    target: str = ""  # chan: phone|tg|wa|max ; assign: telegram_id | gd|rp|kv|kia
 
 
 class AdminUsersListCb(CallbackData, prefix="admlist"):
