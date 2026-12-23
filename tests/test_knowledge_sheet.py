@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from pathlib import Path
 
@@ -264,12 +265,17 @@ def test_knowledge_sync_refresh_all_and_maybe_refresh() -> None:
     # свежие карточки (после 9:00 сегодня) — maybe_refresh не создаёт задачу
     asyncio.run(sync.maybe_refresh_for_user(111))
     # карточка без fetched_at считается устаревшей → фоновое обновление
-    db.settings[_ROLE_KEY.format("rp")] = db.settings[_ROLE_KEY.format("rp")].replace(
-        '"fetched_at"', '"fetched_at_x"', 1)
-    asyncio.run(sync.maybe_refresh_for_user(222))
-    # даём fire-and-forget задаче выполниться
-    for _ in range(10):
-        asyncio.run(asyncio.sleep(0.01))
+    stale = json.loads(db.settings[_ROLE_KEY.format("rp")])
+    stale.pop("fetched_at", None)
+    db.settings[_ROLE_KEY.format("rp")] = json.dumps(stale, ensure_ascii=False)
+
+    async def _maybe_refresh() -> None:
+        await sync.maybe_refresh_for_user(222)
+        pending = list(sync._bg_tasks)
+        assert len(pending) == 1
+        await asyncio.gather(*pending)
+
+    asyncio.run(_maybe_refresh())
     assert '"fetched_at"' in db.settings[_ROLE_KEY.format("rp")]
 
 

@@ -11,6 +11,8 @@
 
 Запуск в контейнере бота:
   docker exec -w /app tg_workflow_bot-workflow-bot-1 python scripts/send_readiness_cards.py
+  docker exec -w /app tg_workflow_bot-workflow-bot-1 python scripts/send_readiness_cards.py --no-force
+      (--no-force не обходит суточный дедуп: шлёт только по изменившимся датам)
 """
 from __future__ import annotations
 
@@ -73,7 +75,9 @@ async def main() -> None:
     notifier = Notifier(bot)
     hub = IntegrationHub(db, sheets=sheets)
     try:
-        sent = await check_instcal_readiness(db, notifier, hub, force=True)
+        sent = await check_instcal_readiness(
+            db, notifier, hub, force="--no-force" not in sys.argv,
+        )
         print("Отправлены карточки по счетам: %s" % (", ".join(sent) if sent else "(нет)"))
     finally:
         await bot.session.close()
