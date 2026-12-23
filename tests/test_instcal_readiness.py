@@ -40,6 +40,19 @@ class FakeNotifier:
         self.bot = FakeBot(self.sent)
 
 
+class FakeFailBot(FakeBot):
+    """Дублёр бота, у которого Telegram недоступен."""
+
+    async def send_message(self, chat_id, text, reply_markup=None, disable_web_page_preview=True):
+        raise RuntimeError("Host unreachable")
+
+
+class FakeFailNotifier(FakeNotifier):
+    def __init__(self):
+        self.sent: list[tuple[int, str]] = []
+        self.bot = FakeFailBot(self.sent)
+
+
 class FakeDB:
     def __init__(self, invoices, users, montazh_days=None):
         self.invoices = invoices
@@ -117,6 +130,23 @@ async def test_card_message_id_saved_for_closing():
     hub = _hub({"26923-1КВ": ("2026-12-05", "")})
     await check_instcal_readiness(db, notifier, hub)
     assert db.readiness_cards[77] == ["1072734744:101"]
+
+
+@pytest.mark.asyncio
+async def test_failed_send_does_not_mark_notified_today():
+    """Недоставленная карточка не должна считаться отправленной сегодня."""
+    db = FakeDB([_inv()], _igor())
+    notifier = FakeFailNotifier()
+    hub = _hub({"26923-1КВ": ("2026-12-05", "")})
+    sent = await check_instcal_readiness(db, notifier, hub)
+    assert sent == []
+    assert db.readiness_states[77] == ("2026-12-05", "", "")
+    assert db.readiness_cards == {}
+
+    ok = FakeNotifier()
+    sent = await check_instcal_readiness(db, ok, hub)
+    assert sent == ["26923-1КВ"]
+    assert db.readiness_states[77][2] == date.today().isoformat()
 
 
 @pytest.mark.asyncio

@@ -173,8 +173,12 @@ async def check_instcal_readiness(
                 # Слово владельца 08.12.2026: после выбора дней карточку надо
                 # пометить «✅ Выполнено» — значит, надо знать, где она лежит.
                 await db.add_readiness_card_msg(inv["id"], ref)
-        await db.set_readiness_state(inv["id"], metal, glass, today)
         if delivered:
+            await db.set_readiness_state(inv["id"], metal, glass, today)
             sent.append(num)
+        elif changed:
+            # Карточка не дошла: новые даты сохранены, но сегодняшним днём
+            # уведомления не помечаем, иначе следующий проход её пропустит.
+            await db.set_readiness_state(inv["id"], metal, glass, "")
 
     return sent
