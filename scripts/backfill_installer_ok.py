@@ -28,6 +28,7 @@ async def main() -> None:
     apply = "--apply" in sys.argv
     db = Database(load_config().db_path)
     await db.connect()
+    await db.conn.execute("PRAGMA busy_timeout=15000")
     try:
         marks = ",".join("?" for _ in _ACTIVE_STAGES)
         cur = await db.conn.execute(
