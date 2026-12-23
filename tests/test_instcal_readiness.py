@@ -105,7 +105,7 @@ async def test_new_metal_date_sends_card():
     uid, text = notifier.sent[0]
     assert uid == 1072734744
     assert "26923-1КВ" in text
-    assert "2026-12-05" in text
+    assert "05.12.2026" in text
     assert db.readiness_states[77][0] == "2026-12-05"
 
 

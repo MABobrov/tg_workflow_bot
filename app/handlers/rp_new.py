@@ -2904,7 +2904,30 @@ async def _do_montazh_assign(
         except (ValueError, TypeError):
             metal_ready = ""
     if metal_ready:
-        items.append(("Металл готов (ориент.)", metal_ready))
+        items.append(("Металл (ориент.)", metal_ready))
+    _glass = str(inv.get("readiness_glass") or "").strip()[:10]
+    if _glass:
+        try:
+            items.append(("Стекло готово", _dt.fromisoformat(_glass).strftime("%d.%m.%Y")))
+        except (ValueError, TypeError):
+            items.append(("Стекло готово", _glass))
+    else:
+        items.append(("Стекло готово", "нет данных"))
+    _days = []
+    try:
+        _rd = inv.get("montazh_days_json")
+        if isinstance(_rd, str) and _rd.strip():
+            import json as _json
+            _rd = _json.loads(_rd)
+        if isinstance(_rd, list):
+            for _x in sorted(str(x)[:10] for x in _rd if str(x or "").strip()):
+                try:
+                    _days.append(_dt.fromisoformat(_x).strftime("%d.%m.%Y"))
+                except (ValueError, TypeError):
+                    _days.append(_x)
+    except (ValueError, TypeError):
+        _days = []
+    items.append(("Дни монтажа", ", ".join(_days) if _days else "не выбраны"))
     # 07.12 (owner): по стоимости ЗП монтаж — согласованная сумма (расчёт −30%)
     # и для б.н. ещё строка «+10%» (= кнопке «🔨 В работу»); кредит — без +10%.
     _agreed = _price_ok_target(inv)
@@ -2912,7 +2935,7 @@ async def _do_montazh_assign(
         if _is_credit(inv):
             items.append(("ЗП монтаж", _f(_agreed)))
         else:
-            items.append(("ЗП монтаж", _f(est_base)))
+            items.append(("ЗП монтаж", _f(_agreed / 1.10)))
             items.append(("ЗП монтаж +10%", _f(_agreed)))
     # 07.12 (owner): суть работ — комментарий из счёта (не прочерк/пусто)
     comment = (inv.get("description") or "").strip()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import html as _html_std
 import json
 import logging
 import re
@@ -1325,7 +1326,7 @@ def format_plan_fact_card(
     if blocked:
         return blocked
 
-    inv_number = inv.get("invoice_number") or "—"
+    inv_number = _html_std.escape(str(inv.get("invoice_number") or "—"))
     amount = float(inv.get("amount") or 0)
 
     est_glass = pf.get("estimated_glass", 0)
@@ -1381,76 +1382,56 @@ def format_plan_fact_card(
     fact_profit = pf.get("actual_profit", 0)
     fact_pct = pf.get("actual_profitability", 0)
 
-    # --- РП: упрощённая карточка (только План + Факт, без Δ) ---
-    if role == "rp":
-        fact_glass = pf.get("fact_glass", 0)
-        fact_metal = pf.get("fact_metal", 0)
+    title = f"План / Факт — №{inv_number}"
 
-        def _fv(v: float) -> str:
-            return f"{v:>10,.0f}" if v else f"{'—':>10s}"
+    def _pair(plan: float, fact: float) -> str:
+        def _n(v: float) -> str:
+            return f"{v:,.0f}".replace(",", " ")
 
-        lines = [
-            f"📊 <b>План / Факт</b> — Счёт №{inv_number}",
-            f"💰 Сумма: {amount:,.0f}₽\n",
-            "<pre>",
-            f"{'':14s} {'План':>10s} {'Факт':>10s}",
-            f"{'Материалы':14s} {materials_total:>10,.0f} {_fv(fact_mat)}",
-            f"{'Установка':14s} {est_inst:>10,.0f} {_fv(fact_inst)}",
-            f"{'Грузчики':14s} {est_load:>10,.0f} {_fv(fact_load)}",
-            f"{'Логистика':14s} {est_log:>10,.0f} {_fv(fact_log)}",
-            "</pre>",
-        ]
-        return "\n".join(lines)
+        return f"{_n(plan)} / {_n(fact) if fact else '—'}"
 
-    # --- ГД: полная карточка (План + Факт + Δ + прибыль) ---
+    def _signed(v: float) -> str:
+        sign = "+" if v > 0 else "−" if v < 0 else ""
+        return f"{sign}{fmt_money(abs(v))}"
+
     def _delta(plan: float, fact: float, invert: bool = False) -> str:
-        # owner 27.06: для строк затрат/налогов показываем (план − факт):
-        # перерасход (факт>план) → отрицательное, экономия (факт<план) → положительное.
-        # Для прибыли (invert=True) — натуральный знак (факт−план): больше прибыли = «+».
-        # Иконка ✅/⚠️ считается по сырому отклонению (raw), знак числа — отдельно.
+        if not fact:
+            return "—"
         raw = fact - plan
         if abs(raw) < 0.5:
-            return "     0 ✅"
+            return "0 ✅"
         d = raw if invert else -raw
-        sign = "+" if d > 0 else ""
         ok = (raw <= 0) if not invert else (raw >= 0)
-        icon = "✅" if ok else "⚠️"
-        return f"{sign}{d:,.0f} {icon}"
+        return f"{_signed(d)} {'✅' if ok else '⚠️'}"
 
-    def _row(
-        label: str, plan: float, fact: float, invert: bool = False,
-        hide_plan: bool = False,
-    ) -> str:
-        """Строка план/факт. hide_plan=True — для строк, где план не имеет смысла
-        для visual consistency (Налог приб., НПН 10%): est_profit от них не зависит,
-        потому показывать «План» вводит в заблуждение (см. ТЗ 2026-05-19 A.6, вариант B).
-        """
-        if hide_plan:
-            if not fact:
-                return f"{label:14s} {'—':>10s} {'—':>10s} {'':>12s}"
-            return f"{label:14s} {'—':>10s} {fact:>10,.0f} {'':>12s}"
-        if not fact:
-            return f"{label:14s} {plan:>10,.0f} {'—':>10s} {'':>12s}"
-        return f"{label:14s} {plan:>10,.0f} {fact:>10,.0f} {_delta(plan, fact, invert):>12s}"
+    # --- РП: упрощённая карточка (только План + Факт, без Δ) ---
+    if role == "rp":
+        items: list[tuple[str, str]] = [
+            ("Сумма", fmt_money(amount)),
+            ("Материалы", _pair(materials_total, fact_mat)),
+            ("Установка", _pair(est_inst, fact_inst)),
+            ("Грузчики", _pair(est_load, fact_load)),
+            ("Логистика", _pair(est_log, fact_log)),
+        ]
+        return format_card_section(emoji="📊", title=title, items=items, width=32)
 
-    lines = [
-        f"📊 <b>План / Факт</b> — Счёт №{inv_number}",
-        f"💰 Сумма: {amount:,.0f}₽\n",
-        "<pre>",
-        f"{'':14s} {'План':>10s} {'Факт':>10s} {'Δ':>12s}",
-    ]
-    # Прибыль факт считаем только если есть факт материалов И установки
+    # --- ГД: полная карточка (План + Факт + Δ + прибыль) ---
     _has_key_facts = bool(fact_mat) and bool(fact_inst)
+    items = [
+        ("Сумма", fmt_money(amount)),
+        ("Материалы", _pair(materials_total, fact_mat)),
+        ("Δ Материалы", _delta(materials_total, fact_mat)),
+        ("Установка", _pair(est_inst, fact_inst)),
+        ("Δ Установка", _delta(est_inst, fact_inst)),
+        ("Грузчики", _pair(est_load, fact_load)),
+        ("Δ Грузчики", _delta(est_load, fact_load)),
+        ("Логистика", _pair(est_log, fact_log)),
+        ("Δ Логистика", _delta(est_log, fact_log)),
+        ("Себест-ть", _pair(est_total, fact_total if _has_key_facts else 0)),
+        ("Δ Себест-ть", _delta(est_total, fact_total if _has_key_facts else 0)),
+    ]
 
-    # ТЗ 2026-05-19 A.6: показываем НДС/Налог приб./НПН строками между
-    # Себест-ть и Прибыль — чтобы визуально Сумма − Себест-ть − НДС − Налог − НПН = Прибыль.
-    # 2026-05-28: для кредитных счетов налоги не считаются (см. db.py:get_full_invoice_cost_card)
-    # и не показываются в карточке (запрос user'а).
     is_credit_inv = bool(inv.get("is_credit"))
-    # План НДС/Налог приб. — зеркало листа Invoices (V/W): НДС = выходной минус
-    # входной по материалам ((Сумма − Материалы)·22/122, как sheets.py _nds),
-    # налог = PROFIT_TAX_RATE от (Сумма − Себест − НДС). owner 27.06; ставка
-    # 20% → 25% owner 16.09 (см. PROFIT_TAX_RATE).
     nds_p = 0.0 if is_credit_inv else (((amount - materials_total) * 22 / 122) if amount else 0.0)
     nds_f = 0.0 if is_credit_inv else (cost.get("nds_fact", 0) or 0)
     tax_p = 0.0 if is_credit_inv else (max(0.0, (amount - est_total - nds_p) * PROFIT_TAX_RATE) if amount else 0.0)
@@ -1458,70 +1439,66 @@ def format_plan_fact_card(
     npn_p = 0.0 if is_credit_inv else float(inv.get("npn_amount") or 0)
     npn_f = npn_p
 
-    lines += [
-        _row("Материалы", materials_total, fact_mat),
-        _row("Установка", est_inst, fact_inst),
-        _row("Грузчики", est_load, fact_load),
-        _row("Логистика", est_log, fact_log),
-        f"{'─' * 14}",
-        _row("Себест-ть", est_total, fact_total if _has_key_facts else 0),
-    ]
     if not is_credit_inv:
-        lines.append(_row("НДС", nds_p, nds_f if _has_key_facts else 0))
-        # owner 27.06: План Налог/НПН показываем (зеркало листа Invoices W/AP).
-        # Ранее были скрыты (A.6 вариант B, hide_plan) — отменено по запросу owner.
-        lines.append(_row("Налог приб.", tax_p, tax_f if _has_key_facts else 0))
+        items += [
+            ("НДС", _pair(nds_p, nds_f if _has_key_facts else 0)),
+            ("Δ НДС", _delta(nds_p, nds_f if _has_key_facts else 0)),
+            ("Налог приб.", _pair(tax_p, tax_f if _has_key_facts else 0)),
+            ("Δ Налог приб.", _delta(tax_p, tax_f if _has_key_facts else 0)),
+        ]
         if npn_p > 0 or npn_f > 0:
-            lines.append(_row("НПН 10%", npn_p, npn_f if _has_key_facts else 0))
-    lines += [
-        f"{'─' * 14}",
-        _row("Прибыль", est_profit, fact_profit if _has_key_facts else 0, invert=True),
-        f"{'Рент-ть':14s} {est_pct:>9.1f}% " + (f"{fact_pct:>9.1f}%" if _has_key_facts else ""),
+            items += [
+                ("НПН 10%", _pair(npn_p, npn_f if _has_key_facts else 0)),
+                ("Δ НПН 10%", _delta(npn_p, npn_f if _has_key_facts else 0)),
+            ]
+
+    fact_profit_val = fact_profit if _has_key_facts else 0
+    items += [
+        ("Прибыль", _pair(est_profit, fact_profit_val)),
+        ("Δ Прибыль", _delta(est_profit, fact_profit_val, invert=True)),
+        ("Рент-ть", f"{est_pct:.1f}% / {fact_pct:.1f}%" if _has_key_facts else f"{est_pct:.1f}% / —"),
     ]
-    # BM — Перерасчёт прибыли. Если owner проставил «Разница себест. расч-факт»
-    # (CO/cost_diff_calc_fact) и долг погашен — берём ЕГО значение (механизм
-    # перерасчёта, owner 23.06); иначе авто (факт−план) при полных факт-данных.
+
     _co = float(inv.get("cost_diff_calc_fact") or 0)
     _no_debt = abs(float(inv.get("outstanding_debt") or 0)) < 1
     if _co and _no_debt:
-        lines.append(f"{'Перерасчёт':14s} {_co:>+10,.0f}")
+        items.append(("Перерасчёт", _signed(_co)))
     elif _has_key_facts:
         recalc = fact_profit - est_profit
         if abs(recalc) > 2000:
-            lines.append(f"{'Перерасчёт':14s} {recalc:>+10,.0f}")
-    # Profit split (inside <pre>)
-    client_source = pf.get("client_source", "own")
-    rp_zp = pf.get("rp_zp", 0)
-    gd_pr = pf.get("gd_profit", 0)
-    src_label = "📋 Лид ГД (75/25)" if client_source == "gd_lead" else "👤 Клиент менеджера (50/50)"
+            items.append(("Перерасчёт", _signed(recalc)))
 
+    text = format_card_section(emoji="📊", title=title, items=items, width=32)
+
+    client_source = pf.get("client_source", "own")
     if pf.get("has_estimated") and est_profit > 0:
-        lines.append(f"{'─' * 14}")
-        lines.append(src_label)
-        lines.append(f"{'Распределение прибыли:'}")
-        lines.append(f"{'  ЗП РП (10%)':14s} {rp_zp:>10,.0f}₽")
-        # ЗП менеджера: источник = AJ (manager_zp_blank) через единый net-payout
-        # с CN-гейтом (owner 27.06: «Правильно: aj», НЕ расчётный сплит pf.manager_zp).
-        mgr_payout = manager_zp_net_payout(inv)
-        lines.append(f"{'  ЗП менеджер':14s} {mgr_payout:>10,.0f}₽")
+        rp_zp = pf.get("rp_zp", 0)
+        gd_pr = pf.get("gd_profit", 0)
+        if client_source == "gd_lead":
+            split_emoji, split_title = "📋", "Лид ГД (75/25)"
+        else:
+            split_emoji, split_title = "👤", "Клиент менеджера (50/50)"
+        split_items: list[tuple[str, str]] = [
+            ("ЗП РП (10%)", fmt_money(rp_zp)),
+            ("ЗП менеджер", fmt_money(manager_zp_net_payout(inv))),
+        ]
         _cn = float(inv.get("zp_manager_hold") or 0)
-        if _cn and abs(float(inv.get("outstanding_debt") or 0)) < 1:
-            lines.append(f"{'  (удержано CN)':14s} {_cn:>+10,.0f}₽")
-            # Сколько удержания уже ушло в авансовый кошелёк менеджера (30.07):
-            # раньше это состояние жило только в БД. Display-only.
+        if _cn and _no_debt:
+            split_items.append(("Удержано CN", _signed(_cn)))
             _adv = float(inv.get("zp_hold_advanced") or 0)
             if _adv > 0:
-                lines.append(f"{'  (в аванс)':14s} {_adv:>10,.0f}₽")
-        lines.append(f"{'  Доля ГД':14s} {gd_pr:>10,.0f}₽")
+                split_items.append(("В аванс", fmt_money(_adv)))
+        split_items.append(("Доля ГД", fmt_money(gd_pr)))
+        text += "\n\n" + format_card_section(
+            emoji=split_emoji, title=split_title, items=split_items, width=32,
+        )
 
-    lines.append("</pre>")
-
+    lines = [text]
     remaining = _compute_remaining_to_buy(inv)
     if remaining is not None:
         lines.extend(_render_remaining_to_buy(remaining))
 
     # ZP status — разрешается при status='ended' AND перерасход ≤ 10 000 ₽.
-    # Для всех остальных (pending/in_progress/paid/credit) — блокировка.
     inv_status = inv.get("status", "")
     if pf.get("has_estimated"):
         if inv_status != "ended":
@@ -1548,7 +1525,6 @@ def format_plan_fact_card(
         lines.append("\n⚠️ Расчётные данные не заполнены")
 
     return "\n".join(lines)
-
 
 def card_num(v: Any) -> str:
     """Число для эталон-ячейки: без ₽, минус — U+2212.
@@ -1885,7 +1861,7 @@ def format_inwork_remaining(invoices: list[dict[str, Any]]) -> str:
             ("Установка", _fmt(rem_inst)),
             ("Услуги", _fmt(rem_svc)),
         ],
-        footer=("Счетов в работе", str(cnt)),
+        footer=("Всего в работе", str(cnt)),
         width=32,
     )
 

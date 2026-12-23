@@ -4980,28 +4980,28 @@ class Database:
         )
         count_ended_year = int((await cur.fetchone())["cnt"] or 0)
 
-        # В работе — installer_ok=1, status НЕ ended/rejected.
+        # В работе — счета, принятые монтажником (стадия in_work / razmery_ok).
+        # Стадия надёжнее installer_ok: старые принятия через «В Работу»
+        # переводили stage в in_work, не выставляя installer_ok=1.
         cur = await self.conn.execute(
             "SELECT COUNT(*) AS cnt FROM invoices "
             "WHERE assigned_to = ? "
             "  AND parent_invoice_id IS NULL "
-            "  AND COALESCE(installer_ok, 0) = 1 "
+            "  AND COALESCE(montazh_stage, '') IN ('in_work', 'razmery_ok') "
             "  AND COALESCE(status, '') NOT IN ('ended', 'rejected')",
             (installer_id,),
         )
         count_in_work = int((await cur.fetchone())["cnt"] or 0)
 
-        # Не взято в работу — всё активное (не ended/rejected, не invoice_end stage),
-        # что НЕ закреплено за этим монтажником в активной работе.
-        # Семантика: count_not_taken = total_active − count_ended − count_in_work.
-        # Включает: assigned_to IS NULL, assigned_to=другой_монтажник,
-        # assigned_to=Игорь+installer_ok=0.
+        # Не взято в работу — активные счета без принятия: не назначенные
+        # (assigned_to IS NULL) или назначенные этому монтажнику, но ещё не
+        # переведённые в работу (stage none/assigned). Чужие счета не считаем.
         cur = await self.conn.execute(
             "SELECT COUNT(*) AS cnt FROM invoices "
             "WHERE parent_invoice_id IS NULL "
-            "  AND COALESCE(status, '') NOT IN ('ended', 'rejected') "
-            "  AND COALESCE(montazh_stage, '') != 'invoice_end' "
-            "  AND NOT (assigned_to = ? AND COALESCE(installer_ok, 0) = 1)",
+            "  AND COALESCE(status, '') IN ('pending', 'in_progress', 'paid', 'credit') "
+            "  AND COALESCE(montazh_stage, 'none') IN ('none', 'assigned') "
+            "  AND (assigned_to IS NULL OR assigned_to = ?)",
             (installer_id,),
         )
         count_not_taken = int((await cur.fetchone())["cnt"] or 0)
@@ -5052,9 +5052,10 @@ class Database:
                 zp_monthly[int(r["m"])] = float(r["s"] or 0)
         zp_total_year = sum(zp_monthly.values())
 
-        # ЗП в работе (не выплачена) — R = estimated_installation, для счетов в работе.
+        # ЗП в работе (не выплачена) — согласованная сумма монтажа, если она
+        # уже есть, иначе смета установки. Счета в работе.
         cur = await self.conn.execute(
-            "SELECT COALESCE(SUM(estimated_installation), 0) AS s FROM invoices "
+            "SELECT COALESCE(SUM(COALESCE(NULLIF(montazh_agreed_amount, 0), estimated_installation)), 0) AS s FROM invoices "
             "WHERE (assigned_to = ? OR installer_ok_by = ?) "
             "  AND parent_invoice_id IS NULL "
             "  AND COALESCE(montazh_stage, '') = 'in_work'",

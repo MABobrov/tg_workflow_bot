@@ -804,6 +804,12 @@ async def invoice_start_manual(cb: CallbackQuery, state: FSMContext, db: Databas
     )
 
 
+def _inv_already_launched(inv: dict) -> bool:
+    """Кредитный/ожидающий счёт уже запущен в работу — повторный запуск запрещён."""
+    stage = str(inv.get("montazh_stage") or "none").strip() or "none"
+    return stage != "none" or bool(str(inv.get("montazh_in_work_at") or "").strip())
+
+
 @router.callback_query(F.data.startswith("invstart_inv:pick:"))
 async def invoice_start_pick_lead(cb: CallbackQuery, state: FSMContext, db: Database) -> None:
     """Менеджер выбрал лид → берём связанный счёт, переходим к client_source."""
@@ -822,7 +828,7 @@ async def invoice_start_pick_lead(cb: CallbackQuery, state: FSMContext, db: Data
     if int(inv.get("created_by") or 0) != cb.from_user.id:
         await cb.message.answer("⛔️ Можно отправить ГД только свой счёт.")  # type: ignore[union-attr]
         return
-    if inv["status"] not in (InvoiceStatus.PENDING_PAYMENT, InvoiceStatus.CREDIT):
+    if inv["status"] not in (InvoiceStatus.PENDING_PAYMENT, InvoiceStatus.CREDIT) or _inv_already_launched(inv):
         await cb.message.answer(  # type: ignore[union-attr]
             f"⚠️ Счёт №{inv.get('invoice_number')} в статусе «{inv['status']}» — "
             "нельзя запустить в работу.\n"
@@ -875,7 +881,7 @@ async def invoice_start_number(message: Message, state: FSMContext, db: Database
         await message.answer("⛔️ Можно отправить ГД только свой счёт.")
         return
 
-    if inv["status"] not in (InvoiceStatus.PENDING_PAYMENT, InvoiceStatus.CREDIT):
+    if inv["status"] not in (InvoiceStatus.PENDING_PAYMENT, InvoiceStatus.CREDIT) or _inv_already_launched(inv):
         await message.answer(
             f"⚠️ Счёт №{text} в статусе «{inv['status']}» — нельзя запустить в работу.\n"
             "В работу запускаются только счета, выставленные РП (безналичные или кредитные)."
@@ -1192,6 +1198,13 @@ async def invoice_start_send(
 
     invoice_id = data["invoice_id"]
     invoice_number = data["invoice_number"]
+    inv_chk = await db.get_invoice(int(invoice_id))
+    if inv_chk and _inv_already_launched(inv_chk):
+        await cb.message.answer(  # type: ignore[union-attr]
+            f"⚠️ Счёт №{invoice_number} уже запущен в работу — повторный запуск не нужен."
+        )
+        await state.clear()
+        return
     inv_data = data.get("invoice_data", {})
     attachments = data.get("attachments", [])
 

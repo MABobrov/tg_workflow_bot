@@ -12,6 +12,7 @@ Covers:
 from __future__ import annotations
 
 import html
+import json
 import logging
 import re
 from datetime import date, datetime, timedelta
@@ -198,7 +199,7 @@ async def start_order_materials(message: Message, state: FSMContext, db: Databas
     if not await require_role_message(message, db, roles=[Role.INSTALLER]):
         return
     await state.clear()
-    all_inv = await db.list_installer_confirmed_invoices()
+    all_inv = await db.list_installer_confirmed_invoices(user_id=message.from_user.id)
     # Только счета в работе (не invoice_ok — работы завершены)
     invoices = [i for i in all_inv if i.get("montazh_stage") in ("in_work", "razmery_ok")]
     b = InlineKeyboardBuilder()
@@ -399,7 +400,7 @@ async def start_order_extra(message: Message, state: FSMContext, db: Database) -
     if not await require_role_message(message, db, roles=[Role.INSTALLER]):
         return
     await state.clear()
-    all_inv = await db.list_installer_confirmed_invoices()
+    all_inv = await db.list_installer_confirmed_invoices(user_id=message.from_user.id)
     # Только счета в работе (не invoice_ok — работы завершены)
     invoices = [i for i in all_inv if i.get("montazh_stage") in ("in_work", "razmery_ok")]
     b = InlineKeyboardBuilder()
@@ -1631,12 +1632,14 @@ async def installer_my_objects(message: Message, db: Database) -> None:
     if not await require_role_message(message, db, roles=[Role.INSTALLER]):
         return
 
-    # Все счета с montazh_stage (назначены на монтаж) — без ограничения по assigned_to (#10)
+    uid = int(message.from_user.id)  # type: ignore[union-attr]
     invoices = await db.list_invoices(limit=200)
+    # Только счета ЭТОГО монтажника (назначенные ему) — чужие не показываем.
     all_inv = [
         i for i in invoices
         if i.get("montazh_stage") and i["montazh_stage"] != "none"
         and not i.get("parent_invoice_id")
+        and i.get("assigned_to") and int(i["assigned_to"]) == uid
     ]
     # Также включаем ENDED без montazh_stage, если ЗП approved
     ended_with_zp = [
@@ -1644,11 +1647,24 @@ async def installer_my_objects(message: Message, db: Database) -> None:
         if i["status"] == InvoiceStatus.ENDED
         and not i.get("parent_invoice_id")
         and (i.get("zp_installer_status") or "not_requested") == "approved"
+        and i.get("assigned_to") and int(i["assigned_to"]) == uid
         and i not in all_inv
     ]
     all_inv.extend(ended_with_zp)
 
-    if not all_inv:
+    # Счета в работе по статусу, но ещё не назначенные монтажнику (РП/ГД не отправили).
+    unassigned = [
+        i for i in invoices
+        if not i.get("parent_invoice_id")
+        and not i.get("assigned_to")
+        and i.get("status") in (
+            InvoiceStatus.PENDING_PAYMENT, InvoiceStatus.IN_PROGRESS,
+            InvoiceStatus.PAID, InvoiceStatus.CREDIT,
+        )
+        and (i.get("montazh_stage") or "none") in ("none", "assigned")
+    ]
+
+    if not all_inv and not unassigned:
         await answer_service(message, "📌 Нет объектов.", delay_seconds=60)
         return
 
@@ -1672,14 +1688,17 @@ async def installer_my_objects(message: Message, db: Database) -> None:
 
     total = len(in_work) + len(waiting) + len(archive)
     # №341 (owner 30.11): карточка-экран раздела — эталон, кнопки под ней.
+    screen_items = [
+        ("🔨 В работе", f"{len(in_work)} шт."),
+        ("✅ Ожидает расчёт", f"{len(waiting)} шт."),
+        ("📦 Архив", f"{len(archive)} шт."),
+    ]
+    if unassigned:
+        screen_items.append(("📋 Не назначены", f"{len(unassigned)} шт."))
     screen = format_card_section(
         emoji="📌", title="Мои объекты",
-        items=[
-            ("🔨 В работе", f"{len(in_work)} шт."),
-            ("✅ Ожидает расчёт", f"{len(waiting)} шт."),
-            ("📦 Архив", f"{len(archive)} шт."),
-        ],
-        total=f"{total} шт.",
+        items=screen_items,
+        total=f"{total + len(unassigned)} шт.",
         total_label="Всего",
     )
 
@@ -1687,6 +1706,8 @@ async def installer_my_objects(message: Message, db: Database) -> None:
     b.button(text=f"🔨 В работе ({len(in_work)})", callback_data="instobj:cat:work")
     b.button(text=f"✅ Ожидает расчёт ({len(waiting)})", callback_data="instobj:cat:waiting")
     b.button(text=f"📦 Архив ({len(archive)})", callback_data="instobj:cat:archive")
+    if unassigned:
+        b.button(text=f"📋 Не назначены ({len(unassigned)})", callback_data="instobj:cat:unassigned")
     b.button(text="⬅️ Назад", callback_data="inst_nav:home")
     b.adjust(1)
 
@@ -1701,6 +1722,7 @@ async def installer_objects_category(cb: CallbackQuery, db: Database) -> None:
     await cb.answer()
 
     cat = cb.data.split(":")[-1]  # type: ignore[union-attr]
+    uid = int(cb.from_user.id)
 
     invoices = await db.list_invoices(limit=200)
     all_inv = [
@@ -1708,12 +1730,26 @@ async def installer_objects_category(cb: CallbackQuery, db: Database) -> None:
         if (i.get("montazh_stage") and i["montazh_stage"] != "none"
             or (i["status"] == InvoiceStatus.ENDED
                 and (i.get("zp_installer_status") or "") == "approved"))
+        and i.get("assigned_to") and int(i["assigned_to"]) == uid
         and not i.get("parent_invoice_id")
+    ]
+    unassigned = [
+        i for i in invoices
+        if not i.get("parent_invoice_id")
+        and not i.get("assigned_to")
+        and i.get("status") in (
+            InvoiceStatus.PENDING_PAYMENT, InvoiceStatus.IN_PROGRESS,
+            InvoiceStatus.PAID, InvoiceStatus.CREDIT,
+        )
+        and (i.get("montazh_stage") or "none") in ("none", "assigned")
     ]
 
     work_stages = ("in_work", "razmery_ok")
     _ZP_DONE = ("payment_sent", "confirmed")  # ЗП выплачена/получена → Архив (E, user 18.06)
-    if cat == "work":
+    if cat == "unassigned":
+        filtered = sorted(unassigned, key=lambda i: i.get("created_at") or "", reverse=True)
+        title = "📋 Не назначены"
+    elif cat == "work":
         filtered = [i for i in all_inv if i.get("montazh_stage") in work_stages]
         filtered.sort(key=lambda i: _STAGE_ORDER.get(i.get("montazh_stage") or "none", 99))
         title = "🔨 В работе"
@@ -1750,12 +1786,20 @@ async def installer_objects_category(cb: CallbackQuery, db: Database) -> None:
         await cb.message.answer(f"{title} ({len(filtered)})\n\n{stats}" + tail_note(len(filtered), 15))  # type: ignore[union-attr]
         card_fn = _build_archive_card
     else:
-        await cb.message.answer(f"{title} ({len(filtered)})" + tail_note(len(filtered), 15))  # type: ignore[union-attr]
+        await cb.message.answer(  # type: ignore[union-attr]
+            f"{title} ({len(filtered)})" + tail_note(len(filtered), 15)
+            + ("\n\nНазначение делает РП — счета ждут монтажника." if cat == "unassigned" else "")
+        )
         card_fn = _build_inst_detail_card
 
     for inv in filtered[:15]:
         card_text = card_fn(inv)
         b = InlineKeyboardBuilder()
+        if cat == "unassigned":
+            b.button(text="⬅️ Назад", callback_data="instobj:back")
+            b.adjust(1)
+            await cb.message.answer(card_text, reply_markup=b.as_markup())  # type: ignore[union-attr]
+            continue
         if cat == "waiting":
             zp_st = inv.get("zp_installer_status") or "not_requested"
             # #18 / Часть 2 (2.3): правка суммы — первичная или повторная на «Счет End».
@@ -2173,7 +2217,7 @@ async def _instcal_open(
         {
             "id": o["id"],
             "invoice_number": (o.get("invoice_number") or "").strip(),
-            "address": (o.get("address") or "").strip(),
+            "address": (o.get("object_address") or o.get("address") or "").strip(),
             "object_address": (o.get("object_address") or "").strip(),
             "cost_metal": o.get("cost_metal") or 0,
             "cost_glass": o.get("cost_glass") or 0,
@@ -2596,7 +2640,7 @@ async def _instcal_notify(
         if not days:
             continue
         num = o["invoice_number"] or f"#{oid}"
-        addr = (o.get("address") or "").strip() or "—"
+        addr = card_addr(o.get("object_address") or o.get("address") or "")
         days_view = ", ".join(
             date.fromisoformat(x).strftime("%d.%m.%Y") for x in days
         )
@@ -2645,7 +2689,7 @@ async def _close_readiness_cards(
             emoji="✅", title="Выполнено: дни монтажа выбраны",
             items=[
                 ("📄 Счёт", (o.get("invoice_number") or "").strip() or str(oid)),
-                ("📍 Адрес", (o.get("address") or "").strip()[:36] or "—"),
+                ("📍 Адрес", card_addr(o.get("object_address") or o.get("address") or "")),
                 ("🗓 Дни", days_view),
             ],
             total="Задача снята",
@@ -2912,6 +2956,7 @@ def _build_inst_detail_card(
 
     est_base = _calc_est_montazh_base(inv)  # ×0.67 для б.н., ×0.95 для кредита
     est_total = _calc_est_montazh(inv)  # итог: база + 10% для б.н., база для кредита
+    agreed_amt = float(inv.get("montazh_agreed_amount") or 0)
 
     zp_st = inv.get("zp_installer_status") or "not_requested"
     zp_lbl = {"approved": "✅ Одобрено", "requested": "⏳ Запрошено",
@@ -2927,7 +2972,7 @@ def _build_inst_detail_card(
             delta = (d - _date.today()).days
             dl_str = d.strftime("%d.%m.%Y")
             if delta < 0:
-                days_str = f"просрочен {-delta} дн."
+                days_str = f"−{-delta} дн." if -delta > 0 else "просрочен"
             elif delta == 0:
                 days_str = "сегодня"
             elif delta <= 7:
@@ -2944,6 +2989,26 @@ def _build_inst_detail_card(
     # счета в работе) карточка прежняя.
     show_zp_payout = agreed is not None and float(agreed) > 0
 
+    def _fmt_iso(v) -> str:
+        s = str(v or "").strip()[:10]
+        if not s:
+            return ""
+        try:
+            return _date.fromisoformat(s).strftime("%d.%m.%Y")
+        except (ValueError, TypeError):
+            return s
+
+    days_view = ""
+    try:
+        _raw_days = inv.get("montazh_days_json")
+        if isinstance(_raw_days, str) and _raw_days.strip():
+            _raw_days = json.loads(_raw_days)
+        if isinstance(_raw_days, list):
+            _days = sorted(_fmt_iso(x) for x in _raw_days if str(x or "").strip())
+            days_view = ", ".join(_days)
+    except (ValueError, TypeError, json.JSONDecodeError):
+        days_view = ""
+
     # телефон скрыт для монтажника
     items: list[tuple[str, str]] = [
         ("Менеджер", mgr),
@@ -2951,12 +3016,22 @@ def _build_inst_detail_card(
     ]
     if lead_name:
         items.append(("Клиент", lead_name))
-    if est_total and not show_zp_payout:
+    if agreed_amt > 0 and not show_zp_payout:
+        if _is_credit(inv):
+            items.append(("Согласовано", _f(agreed_amt)))
+        else:
+            items.append(("Монтаж", _f(agreed_amt / 1.10)))
+            items.append(("Монтаж+10%", _f(agreed_amt)))
+    elif est_total and not show_zp_payout:
         if _is_credit(inv):
             items.append(("Монтаж", _f(est_total)))
         else:
             items.append(("Монтаж", _f(est_base)))
             items.append(("Монтаж+10%", _f(est_total)))
+    if stage in ("in_work", "razmery_ok", "assigned") and not show_zp_payout:
+        items.append(("Металл", _fmt_iso(inv.get("readiness_metal")) or "нет данных"))
+        items.append(("Стекло", _fmt_iso(inv.get("readiness_glass")) or "нет данных"))
+        items.append(("Дни", days_view or "не выбраны"))
     if zp_val and not show_zp_payout:
         items.append(("ЗП сумма", _f(zp_val)))
     items.append(("ЗП статус", zp_lbl))
@@ -2976,7 +3051,10 @@ def _build_inst_detail_card(
     if show_zp_payout:
         total = _f(agreed)  # Итого = согласованный монтаж (montazh_agreed)
     else:
-        total = _f(zp_val) if zp_val else (_f(est_total) if est_total else None)
+        total = (
+            _f(zp_val) if zp_val
+            else (_f(agreed_amt) if agreed_amt > 0 else (_f(est_total) if est_total else None))
+        )
 
     return _short(format_card_section(
         emoji="📄",
@@ -4660,7 +4738,30 @@ async def installer_work_view_card(
         except (ValueError, TypeError):
             metal_ready = ""
     if metal_ready:
-        items.append(("Металл готов (ориент.)", metal_ready))
+        items.append(("Металл (ориент.)", metal_ready))
+    _glass = str(inv.get("readiness_glass") or "").strip()[:10]
+    if _glass:
+        try:
+            items.append(("Стекло готово", _dt.fromisoformat(_glass).strftime("%d.%m.%Y")))
+        except (ValueError, TypeError):
+            items.append(("Стекло готово", _glass))
+    else:
+        items.append(("Стекло готово", "нет данных"))
+    _days = []
+    try:
+        _rd = inv.get("montazh_days_json")
+        if isinstance(_rd, str) and _rd.strip():
+            import json as _json
+            _rd = _json.loads(_rd)
+        if isinstance(_rd, list):
+            for _x in sorted(str(x)[:10] for x in _rd if str(x or "").strip()):
+                try:
+                    _days.append(_dt.fromisoformat(_x).strftime("%d.%m.%Y"))
+                except (ValueError, TypeError):
+                    _days.append(_x)
+    except (ValueError, TypeError):
+        _days = []
+    items.append(("Дни монтажа", ", ".join(_days) if _days else "не выбраны"))
     # 07.12 (owner): по стоимости ЗП монтаж — согласованная сумма (расчёт −30%)
     # и для б.н. ещё строка «+10%» (= кнопке «🔨 В работу»); кредит — без +10%.
     _agreed = _price_ok_target(inv)
@@ -4668,7 +4769,7 @@ async def installer_work_view_card(
         if _is_credit(inv):
             items.append(("ЗП монтаж", _f(_agreed)))
         else:
-            items.append(("ЗП монтаж", _f(est_base)))
+            items.append(("ЗП монтаж", _f(_agreed / 1.10)))
             items.append(("ЗП монтаж +10%", _f(_agreed)))
     comment = (inv.get("description") or "").strip()
     # 07.12 (owner): прочерк/пусто в описании счёта — не показывать
@@ -4754,8 +4855,9 @@ async def installer_price_ok(
     # долю нового монтажника: BJ = paid_prev − paid_prev = 0 (ТЗ §3.2 13.10).
     agreed = _price_ok_target(inv)
     await db.conn.execute(
-        "UPDATE invoices SET montazh_agreed_amount = ?, assigned_to = ?, updated_at = ? WHERE id = ?",
-        (agreed, u.id, datetime.now().isoformat(), invoice_id),
+        "UPDATE invoices SET montazh_agreed_amount = ?, assigned_to = ?, "
+        "installer_ok = 1, installer_ok_by = ?, installer_ok_at = ?, updated_at = ? WHERE id = ?",
+        (agreed, u.id, u.id, datetime.now().isoformat(), datetime.now().isoformat(), invoice_id),
     )
     await db.conn.commit()
     # №50 (owner 15.11): аудит правки цены монтажником (принятие в работу).

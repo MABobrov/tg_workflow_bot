@@ -25,25 +25,39 @@ from ..db import Database
 from ..enums import Role
 from ..services.integration_hub import IntegrationHub
 from ..services.notifier import Notifier
-from ..utils import format_card_section, has_any_role
+from ..utils import card_addr, format_card_section, has_any_role
 
 log = logging.getLogger(__name__)
 
 _ACTIVE_STAGES = ("in_work", "razmery_ok")
 
 
+def _fmt_date(v: object) -> str:
+    s = str(v or "").strip()[:10]
+    if not s:
+        return ""
+    try:
+        return date.fromisoformat(s).strftime("%d.%m.%Y")
+    except (ValueError, TypeError):
+        return s
+
+
 def _readiness_card(inv: dict, metal: str, glass: str) -> tuple[str, InlineKeyboardBuilder]:
     num = inv.get("invoice_number") or f"#{inv['id']}"
-    addr = (inv.get("address") or "").strip() or "—"
+    addr = card_addr(inv.get("object_address") or inv.get("address"))
+    items = [
+        ("📄 Счёт", num),
+        ("📍 Адрес", addr),
+        ("🔩 Металл", _fmt_date(metal) or "—"),
+        ("🔷 Стекло", _fmt_date(glass) or "—"),
+    ]
+    _dl = _fmt_date(inv.get("deadline_end_date"))
+    if _dl:
+        items.append(("📅 Срок", _dl))
     text = format_card_section(
         emoji="🔩", title="Материалы готовы",
-        items=[
-            ("📄 Счёт", num),
-            ("📍 Адрес", addr[:36]),
-            ("🔩 Металл", metal or "—"),
-            ("🔷 Стекло", glass or "—"),
-        ],
-        total="Внесите дату монтажа в календарь",
+        items=items,
+        total="Внести дату",
         total_label="Далее",
     )
     b = InlineKeyboardBuilder()
@@ -148,7 +162,11 @@ async def check_instcal_readiness(
 
         text, kb = _readiness_card(inv, metal, glass)
         delivered = False
-        for uid in recipients:
+        assigned = inv.get("assigned_to")
+        targets = [int(assigned)] if assigned else recipients
+        for uid in targets:
+            if uid not in recipients:
+                continue
             ref = await _send_card(notifier, uid, text, kb)
             if ref:
                 delivered = True

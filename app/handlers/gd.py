@@ -79,6 +79,7 @@ from ..utils import (
     build_gd_sync_card_text,
     build_gd_task_labels,
     build_invoice_section,
+    card_addr,
     format_card_section,
     format_dt_iso,
     format_invoice_card_standard,
@@ -263,8 +264,9 @@ async def _build_gd_invoices_view(db: Database, user_id: int):
 
     Внутри раздела строка категории из блока убрана — она уехала в заголовок
     сообщения, и повторять её у каждой оплаты значило бы гнать шум. Блок стал
-    двухстрочным, сумма переехала в первую строку:
-        №{номер счёта} · {улица}              {сумма}
+    трёхстрочным (ширина эталона 32):
+        №{номер счёта}                    {сумма}
+        {улица}
         от: {инициатор} ({роль}) · мен. {КВ/КИА/НПН}
 
     Только отображение, боевых данных не пишет
@@ -347,35 +349,35 @@ async def _build_gd_invoices_view(db: Database, user_id: int):
     sum_foot = [("Итого", _money(sum(cat_total.values())))]
 
     # --- строки: разделы ------------------------------------------------------
-    # блок = [(label, value)]; value="" → строка без right-align
-    sec_blocks: dict[str, list[list[tuple[str, str]]]] = {}
+    sec_blocks: dict[str, list[dict]] = {}
     for k in cats:
-        blocks: list[list[tuple[str, str]]] = []
-        for i in items_by_cat[k]:
-            blocks.append([
-                (f"№{html.escape(i['inv_num'])} · {html.escape(i['street'])}", _money(i["amount"])),
-                (f"от: {i['who']} · мен. {i['mgr']}", ""),
-            ])
-        sec_blocks[k] = blocks
+        sec_blocks[k] = items_by_cat[k]
 
     # Динамическая ширина: max визуальная по всем right-align (label+value, +1
-    # зазор) и левым (value="") строкам — ОДНА на все сообщения экрана.
+    # зазор) — ОДНА на все сообщения экрана, но не шире эталона (32).
     raw: list[int] = []
     for lbl, val in sum_rows + sum_foot:
         raw.append(vw(INDENT) + vw(lbl) + 1 + vw(val))
     for k in cats:
-        for blk in sec_blocks[k]:
-            for lbl, val in blk:
-                raw.append(vw(INDENT) + vw(lbl) + (1 + vw(val) if val else 0))
+        for i in sec_blocks[k]:
+            raw.append(
+                vw(INDENT) + vw(html.escape(f"№{i['inv_num']}"))
+                + 1 + vw(_money(i["amount"]))
+            )
+            raw.append(vw(INDENT) + vw(f"{i['street']}"))
+            raw.append(vw(INDENT) + vw(f"от: {i['who']} · мен. {i['mgr']}"))
         raw.append(vw(INDENT) + vw("Итого") + 1 + vw(_money(cat_total[k])))
-    width = max(raw) if raw else 30
+    width = min(max(raw) if raw else 30, 31)
 
     def _rline(lbl: str, val: str) -> str:
-        pad = max(1, width - 1 - vw(INDENT) - vw(lbl) - vw(val))  # №341: 1 символ до края
+        pad = max(1, width - vw(INDENT) - vw(lbl) - vw(val))  # правый край — width
         return f"{INDENT}{lbl}{' ' * pad}{val}"
 
     def _rule() -> str:
         return INDENT + "━" * 14  # единая длина: половина карточки
+
+    def _fit(line: str) -> str:
+        return line if len(line) <= width else line[: width - 1] + "…"
 
     out: list[tuple[str, InlineKeyboardBuilder | None]] = []
 
@@ -387,11 +389,12 @@ async def _build_gd_invoices_view(db: Database, user_id: int):
     for idx, k in enumerate(cats):
         icon = icon_by_cat.get(k, "🧱")
         body_lines: list[str] = []
-        for j, blk in enumerate(sec_blocks[k]):
+        for j, i in enumerate(sec_blocks[k]):
             if j:
                 body_lines.append("")  # пустая строка-разделитель между блоками
-            for lbl, val in blk:
-                body_lines.append(_rline(lbl, val) if val else f"{INDENT}{lbl}")
+            body_lines.append(_rline(html.escape(f"№{i['inv_num']}"), _money(i["amount"])))
+            body_lines.append(_fit(f"{INDENT}{html.escape(i['street'])}"))
+            body_lines.append(_fit(f"{INDENT}от: {i['who']} · мен. {i['mgr']}"))
         body_lines.append(_rule())
         body_lines.append(_rline("Итого", _money(cat_total[k])))
 
@@ -448,8 +451,66 @@ async def _is_gd(db: Database, user_id: int) -> bool:
 
 
 def _gd_invstart_eligible(inv: dict) -> bool:
-    """Счёт можно запустить в работу: ждёт оплаты или кредитный."""
-    return inv.get("status") in (InvoiceStatus.PENDING_PAYMENT, InvoiceStatus.CREDIT)
+    """Счёт можно запустить в работу: ждёт оплаты или кредитный и ещё не запущен."""
+    if inv.get("status") not in (InvoiceStatus.PENDING_PAYMENT, InvoiceStatus.CREDIT):
+        return False
+    stage = str(inv.get("montazh_stage") or "none").strip() or "none"
+    if stage != "none":
+        return False
+    if str(inv.get("montazh_in_work_at") or "").strip():
+        return False
+    return True
+
+
+def _gd_invoices_work_payload(
+    db: Database, invoices: list[dict], can_start: bool,
+) -> tuple[str, InlineKeyboardBuilder]:
+    """Текст и клавиатура экрана «Счета в работе ГД» (общие для входа и Обновить)."""
+    n_pending = sum(1 for inv in invoices if inv.get("status") == "pending")
+    n_progress = sum(1 for inv in invoices if inv.get("status") == "in_progress")
+    n_paid = sum(1 for inv in invoices if inv.get("status") == "paid")
+    n_credit = sum(1 for inv in invoices if inv.get("status") == "credit")
+
+    header_parts: list[str] = []
+    if n_pending:
+        header_parts.append(f"⏳ Ждёт: {n_pending}")
+    if n_progress:
+        header_parts.append(f"🔄 В работе: {n_progress}")
+    if n_paid:
+        header_parts.append(f"✅ Оплачены: {n_paid}")
+    if n_credit:
+        header_parts.append(f"🏦 Кредит: {n_credit}")
+
+    b = InlineKeyboardBuilder()
+    for inv in invoices[:20]:
+        num = inv.get("invoice_number") or f"#{inv['id']}"
+        addr = card_addr(inv.get("object_address") or "")
+        status_icon = {
+            "pending": "⏳", "in_progress": "🔄", "paid": "✅", "credit": "🏦",
+        }.get(inv.get("status") or "", "•")
+        try:
+            amt = f"{float(inv.get('amount', 0)):,.0f}₽".replace(",", " ")
+        except (ValueError, TypeError):
+            amt = ""
+        label = f"{status_icon} №{num}"
+        if addr and addr != "—":
+            label += f" — {addr}"
+        if amt:
+            label += f" ({amt})"
+        b.button(text=label[:60], callback_data=f"gd_work:view:{inv['id']}")
+    if can_start:
+        b.button(text="💼 Счёт в работу", callback_data="gd_invstart:list")
+    b.button(text="🔄 Обновить", callback_data="gd_work:refresh")
+    b.button(text="⬅️ Назад", callback_data="nav:home")
+    b.adjust(1)
+
+    text = (
+        f"📊 <b>Счета в работе</b> ({len(invoices)})\n"
+        f"{' | '.join(header_parts)}\n"
+        + tail_note(len(invoices), 20) + "\n"
+        "Нажмите на счёт для просмотра:"
+    )
+    return text, b
 
 
 @router.message(F.text.startswith(GD_BTN_INVOICES_WORK))
@@ -482,45 +543,7 @@ async def gd_invoices_work(message: Message, db: Database) -> None:
     from ..utils import format_inwork_remaining
     await message.answer(format_inwork_remaining(invoices))
 
-    n_pending = sum(1 for inv in invoices if inv.get("status") == "pending")
-    n_progress = sum(1 for inv in invoices if inv.get("status") == "in_progress")
-    n_paid = sum(1 for inv in invoices if inv.get("status") == "paid")
-
-    header_parts: list[str] = []
-    if n_pending:
-        header_parts.append(f"⏳ Ждёт: {n_pending}")
-    if n_progress:
-        header_parts.append(f"🔄 В работе: {n_progress}")
-    if n_paid:
-        header_parts.append(f"✅ Оплачены: {n_paid}")
-
-    b = InlineKeyboardBuilder()
-    for inv in invoices[:20]:
-        num = inv.get("invoice_number") or f"#{inv['id']}"
-        addr = (inv.get("object_address") or "")[:25]
-        status_icon = {"pending": "⏳", "in_progress": "🔄", "paid": "✅"}.get(inv["status"], "")
-        try:
-            amt = f"{float(inv.get('amount', 0)):,.0f}₽"
-        except (ValueError, TypeError):
-            amt = ""
-        label = f"{status_icon} №{num}"
-        if addr:
-            label += f" — {addr}"
-        if amt:
-            label += f" ({amt})"
-        b.button(text=label[:60], callback_data=f"gd_work:view:{inv['id']}")
-    if can_start:
-        b.button(text="💼 Счёт в работу", callback_data="gd_invstart:list")
-    b.button(text="🔄 Обновить", callback_data="gd_work:refresh")
-    b.button(text="⬅️ Назад", callback_data="nav:home")
-    b.adjust(1)
-
-    text = (
-        f"📊 <b>Счета в работе</b> ({len(invoices)})\n"
-        f"{' | '.join(header_parts)}\n"
-        + tail_note(len(invoices), 20) + "\n"
-        "Нажмите на счёт для просмотра:"
-    )
+    text, b = _gd_invoices_work_payload(db, invoices, can_start)
     await message.answer(text, reply_markup=b.as_markup())
 
 
@@ -550,45 +573,7 @@ async def gd_invoices_work_refresh(cb: CallbackQuery, db: Database) -> None:
     from ..utils import format_inwork_remaining
     await cb.message.answer(format_inwork_remaining(invoices))  # type: ignore[union-attr]
 
-    n_pending = sum(1 for inv in invoices if inv.get("status") == "pending")
-    n_progress = sum(1 for inv in invoices if inv.get("status") == "in_progress")
-    n_paid = sum(1 for inv in invoices if inv.get("status") == "paid")
-
-    header_parts: list[str] = []
-    if n_pending:
-        header_parts.append(f"⏳ Ждёт: {n_pending}")
-    if n_progress:
-        header_parts.append(f"🔄 В работе: {n_progress}")
-    if n_paid:
-        header_parts.append(f"✅ Оплачены: {n_paid}")
-
-    b = InlineKeyboardBuilder()
-    for inv in invoices[:20]:
-        num = inv.get("invoice_number") or f"#{inv['id']}"
-        addr = (inv.get("object_address") or "")[:25]
-        status_icon = {"pending": "⏳", "in_progress": "🔄", "paid": "✅"}.get(inv["status"], "")
-        try:
-            amt = f"{float(inv.get('amount', 0)):,.0f}₽"
-        except (ValueError, TypeError):
-            amt = ""
-        label = f"{status_icon} №{num}"
-        if addr:
-            label += f" — {addr}"
-        if amt:
-            label += f" ({amt})"
-        b.button(text=label[:60], callback_data=f"gd_work:view:{inv['id']}")
-    if can_start:
-        b.button(text="💼 Счёт в работу", callback_data="gd_invstart:list")
-    b.button(text="🔄 Обновить", callback_data="gd_work:refresh")
-    b.button(text="⬅️ Назад", callback_data="nav:home")
-    b.adjust(1)
-
-    text = (
-        f"📊 <b>Счета в работе</b> ({len(invoices)})\n"
-        f"{' | '.join(header_parts)}\n"
-        + tail_note(len(invoices), 20) + "\n"
-        "Нажмите на счёт для просмотра:"
-    )
+    text, b = _gd_invoices_work_payload(db, invoices, can_start)
     await cb.message.answer(text, reply_markup=b.as_markup())  # type: ignore[union-attr]
 
 
@@ -653,7 +638,11 @@ async def gd_invstart_list(cb: CallbackQuery, db: Database) -> None:
         limit=30,
     )
     # Без создателя (РП/менеджера) счёт запускать некому подтверждать — не показываем.
-    invoices = [i for i in invoices if i.get("created_by")]
+    # Уже запущенные кредитные (стадия не none / есть montazh_in_work_at) исключаем.
+    invoices = [
+        i for i in invoices
+        if i.get("created_by") and _gd_invstart_eligible(i)
+    ]
 
     if not invoices:
         await cb.message.answer(  # type: ignore[union-attr]
@@ -665,9 +654,11 @@ async def gd_invstart_list(cb: CallbackQuery, db: Database) -> None:
     b = InlineKeyboardBuilder()
     for inv in invoices:
         num = inv.get("invoice_number") or f"#{inv['id']}"
-        addr = (inv.get("object_address") or "")[:25]
+        addr = card_addr(inv.get("object_address") or "")
+        if addr == "—":
+            addr = ""
         try:
-            amt = f"{float(inv.get('amount', 0)):,.0f}₽"
+            amt = f"{float(inv.get('amount', 0)):,.0f}₽".replace(",", " ")
         except (ValueError, TypeError):
             amt = ""
         icon = "🏦" if inv.get("status") == InvoiceStatus.CREDIT else "⏳"
