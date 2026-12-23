@@ -325,7 +325,7 @@ async def _build_gd_invoices_view(db: Database, user_id: int):
         if inv_id:
             inv = await db.get_invoice(int(inv_id))
             addr = (inv or {}).get("object_address") or ""
-        street = _addr_cell(addr, 14) if addr else "—"
+        street = _addr_cell(addr, 28) if addr else "—"
         items_by_cat.setdefault(cat, []).append({
             "task_id": int(t["id"]),
             "inv_num": inv_num,

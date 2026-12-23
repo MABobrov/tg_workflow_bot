@@ -124,6 +124,25 @@ def _street(addr, width):
     return (a[:width]).strip() or "?"
 
 
+def _clip_addr(text, width):
+    """Обрезать адрес по ширине без разрыва слова: по границе слова + «…»."""
+    s = (text or "").strip()
+    if width <= 0:
+        return ""
+    if len(s) <= width:
+        return s
+    if width == 1:
+        return "…"
+    raw = s[:width - 1]
+    if (
+        raw and not raw.endswith(" ")
+        and s[width - 1:width] not in ("", " ")
+        and " " in raw
+    ):
+        raw = raw.rsplit(" ", 1)[0]
+    return (raw.rstrip(" ,.-") or s[:width - 1]).rstrip(" ,.-") + "…"
+
+
 def _addr_cell(addr, width):
     """Первая колонка карточки «Этапы работы» (owner 25.07).
 
@@ -137,8 +156,8 @@ def _addr_cell(addr, width):
     m = _CITY_RE.match(a)
     city = m.group(1) if m else ""
     if city and city.lower() != "москва":
-        return (city[:width]).strip() or "?"
-    return _street(a, width)
+        return _clip_addr(city, width) or "?"
+    return _clip_addr(_street(a, len(a) + 1), width) or "?"
 
 
 def _mont(assigned, group=None, empty="⬛"):
