@@ -99,6 +99,7 @@ def _inv(**over):
         "readiness_metal": "",
         "readiness_glass": "",
         "readiness_notified_day": "",
+        "readiness_card_msg": "1072734744:99",
     }
     base.update(over)
     return base
@@ -160,6 +161,21 @@ async def test_dedup_same_day_no_resend():
     hub = _hub({"26923-1КВ": ("2026-12-05", "")})
     await check_instcal_readiness(db, notifier, hub)
     assert notifier.sent == []
+
+
+@pytest.mark.asyncio
+async def test_undelivered_marked_today_is_retried():
+    """След старого сбоя: день помечен, id карточки пуст → повторяем, не ждём завтра."""
+    today = date.today().isoformat()
+    db = FakeDB(
+        [_inv(readiness_metal="2026-12-04", readiness_notified_day=today, readiness_card_msg="")],
+        _igor(),
+    )
+    notifier = FakeNotifier()
+    hub = _hub({"26923-1КВ": ("2026-12-04", "")})
+    sent = await check_instcal_readiness(db, notifier, hub)
+    assert sent == ["26923-1КВ"]
+    assert len(notifier.sent) == 1
 
 
 @pytest.mark.asyncio

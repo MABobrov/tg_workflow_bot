@@ -156,7 +156,12 @@ async def check_instcal_readiness(
         if days_set:
             # Дни монтажа уже внесены — не дёргаем Игоря.
             continue
-        if not changed and notified_day == today and not force:
+        # Дедуп только если карточка сегодня действительно дошла (есть её id):
+        # старый сбой отправки мог пометить день, не сохранив сообщение.
+        if (
+            not changed and notified_day == today and not force
+            and (inv.get("readiness_card_msg") or "").strip()
+        ):
             # Уже отправляли сегодня (дедуп / «Отложить») — до завтра.
             continue
 
