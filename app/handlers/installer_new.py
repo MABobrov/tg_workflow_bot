@@ -6682,6 +6682,9 @@ async def advance_distribute_pick(
     # закрыть авансом можно остаток базы = (agreed − аванс×1.10) / 1.10. Кредит — 1:1.
     # Та же арифметика, что в db.apply_advance_to_invoice_now — лимит здесь и там один.
     k = 1.0 if _is_credit(inv) else 1.10
+    # Допуск как в db.apply_advance_to_invoice_now: у б/н 1 ₽ (база после /1.10 дробная —
+    # ввод целыми рублями обязан закрывать ЗП целиком), у кредита 0.001.
+    tol = 0.001 if k == 1.0 else 1.0
     remaining = round((agreed - taken * k) / k, 2)
     if agreed <= 0 or remaining <= 0.001:
         await cb.message.answer(  # type: ignore[union-attr]
@@ -6691,8 +6694,12 @@ async def advance_distribute_pick(
         return
     data = await state.get_data()
     unallocated = float(data.get("adv_dist_unallocated") or 0)
-    limit = min(unallocated, remaining)
-    await state.update_data(adv_dist_invoice_id=invoice_id, adv_dist_remaining=remaining)
+    # Потолок ввода — тот же, что пропустит db.apply_advance_to_invoice_now:
+    # доступный аванс и остаток базы ЗП с допуском (б/н — 1 ₽ на округление).
+    limit = min(unallocated, (agreed - taken * k + tol) / k)
+    await state.update_data(
+        adv_dist_invoice_id=invoice_id, adv_dist_remaining=remaining, adv_dist_limit=limit,
+    )
     await state.set_state(AdvanceDistributeSG.enter_amount)
     num = inv.get("invoice_number") or f"#{invoice_id}"
     _base_note = "" if k == 1.0 else " авансом (без надбавки 10%)"
@@ -6700,7 +6707,8 @@ async def advance_distribute_pick(
         f"📍 <b>{num}</b>\n"
         f"Согласованная ЗП-монтаж: <b>{_fmt_money(agreed)} ₽</b>\n"
         f"Остаток к закрытию{_base_note}: <b>{_fmt_money(remaining)} ₽</b>\n"
-        f"Доступно аванса: <b>{_fmt_money(limit)} ₽</b>\n\n"
+        f"Доступно аванса: <b>{_fmt_money(unallocated)} ₽</b>\n"
+        f"Максимум к вводу: <b>{_fmt_money(int(limit))} ₽</b>\n\n"
         f"Введите сумму к применению (₽):"
     )
 
@@ -6725,10 +6733,10 @@ async def advance_distribute_amount(
     invoice_id = int(data.get("adv_dist_invoice_id") or 0)
     remaining = float(data.get("adv_dist_remaining") or 0)
     unallocated = float(data.get("adv_dist_unallocated") or 0)
-    limit = min(unallocated, remaining)
+    limit = float(data.get("adv_dist_limit") or min(unallocated, remaining))
     if val > limit + 0.001:
         await message.answer(
-            f"⚠️ Максимум {_fmt_money(limit)} ₽ "
+            f"⚠️ Максимум {_fmt_money(int(limit))} ₽ "
             f"(остаток ЗП {_fmt_money(remaining)} ₽, доступно аванса {_fmt_money(unallocated)} ₽)."
         )
         return
