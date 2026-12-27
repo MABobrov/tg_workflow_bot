@@ -5713,20 +5713,19 @@ async def build_installer_advance_card(
     Read-only: НИЧЕГО не пишет в БД / Google Sheets / задачи. Показывается сразу
     при входе монтажника в «Аванс» (handlers/installer_new._send_zp_submenu).
 
-    Макет (user 2026-06-09, перекомпонован вечером):
+    Макет (user 2026-06-09, перекомпонован вечером; дизайн — эталон
+    feedback_card_template_standard, format_card_section width=32):
       • строка «Аванс Вход» = ПОСЛЕДНЯЯ заявка-приход аванса (total_amount + дата);
-      • верхний разделитель — полная ширина;
-      • таблица ТОЛЬКО по объектам с авансом (CG > 0). Аванс по счёту = ровно как лист
-        Invoices (CG, sheets.py cells[84]) — полный зачёт по счёту БЕЗ фильтров. Числа «к».
-        Улица с начала строки (6-7 букв) + метка «б/н» (безнал) / «кр» (кредит) через 1
-        пробел — кредит-признак счёта (user 09.06 веч.). Ширина 39 (шире 34, метка норм. 3;
-        столбцы равной ширины 7; без переноса на узком экране). Колонки ЗП/Аванс/Остаток
-        равномерно, Дата — у правого края:
-          Объект  = _street(object_address)[:7] + б/н|кр
+      • таблица по объектам с авансом (CG > 0) — отдельными секциями: ЗП / Аванс /
+        Остаток. Аванс по счёту = ровно как лист Invoices (CG, sheets.py cells[84]) —
+        полный зачёт по счёту БЕЗ фильтров. Числа «к». Метка «б/н» (безнал) / «кр»
+        (кредит) в шапке секции объекта — кредит-признак счёта (user 09.06 веч.).
+        Колонки ЗП/Аванс/Остаток равномерно, Дата — в шапке секции:
+          Объект  = card_addr(object_address, 14) (иначе номер счёта)
           ЗП      = BJ + CG   (Остаток + Аванс)
           Аванс   = CG  «Аванс монтажника» (зачтённый аванс по счёту; б/н ×1.10)
           Остаток = BJ  «ЗП Монтажник» (Согласовано − Выплачено)
-          Дата    = CH  «Дата аванса» (дата зачёта; прижата к правому краю)
+          Дата    = CH  «Дата аванса» (дата зачёта)
       • разделитель ПЕРЕД итогами — 50% длины (user 10.06);
       • «Авансовый баланс» = Аванс Вход − Σ базы аванса (без +10%) → 0;
       • «Остаток в ЗП» = Σ BJ.
@@ -5833,36 +5832,39 @@ async def build_installer_advance_card(
     bal_itogo = vhod_amount - sum_base     # user 09.06: Вход − Σ базы аванса (без +10%) → 0
     ost_zp_itogo = sum_bj
 
-    # --- Рендер (<pre>; ширина 39 — шире прежних 34, user 10.06) ---
-    # Выравнивание устойчивое к кириллице Telegram (user 09.06): объект + метка —
-    # единым блоком СЛЕВА; числовые колонки (ЗП/Аванс/Остаток/Дата) — СПРАВА, только
-    # цифры (моноширинные). БЕЗ точек-разделителей; ₽ только в итоговых строках
-    # (не колонки), в таблице — «к» без ₽. Метка нормализована до 3 симв. (`mk:<3s`),
-    # столбцы — равной ширины 7 с увеличенным зазором → визуально ровнее (user 10.06).
-    FULL = "━" * 20          # верхний разделитель ≈ полная ширина 39 (━ ≈ 2 симв.)
-    HALF = "━" * 10          # разделитель ПЕРЕД итогами — 50% длины (user 10.06)
-
-    def _row(left: str, zp: str, adv: str, ost: str, dt: str) -> str:
-        return f"{left[:11]:<11s}{zp:>7s}{adv:>7s}{ost:>7s}{dt:>7s}"
-
-    def _label(street: str, mk: str) -> str:
-        return f"{street[:7]:<7s} {mk:<3s}"   # ровно 11: улица 7 + пробел + метка 3
-
-    lines: list[str] = []
-    lines.append(f"Аванс Вход: {_rub(vhod_amount)} ({vhod_date})")
-    lines.append(FULL)
-    lines.append(_row("Объект", "ЗП", "Аванс", "Остат", "Дата"))
-    if table:
-        for street, mk, zp, adv_cg, adv_date, bj in table:
-            lines.append(_row(_label(street, mk), _k(zp), _k(adv_cg), _k(bj), adv_date))
-    else:
-        lines.append("нет счетов с авансом")
-    lines.append(HALF)
-    lines.append(f"Авансовый баланс: {_rub(bal_itogo)}")
-    lines.append(f"Остаток в ЗП: {_rub(ost_zp_itogo)}")
-
-    body = "\n".join(lines)
-    return f"<b>💰  Аванс — история</b>\n<pre>{body}</pre>"
+    # --- Рендер эталонного образца (format_card_section, ширина 32) ---
+    # Шапка <b>эмодзи  Название</b> вне <pre>; тело <pre> с отступом 3, правый край
+    # width-1, разделитель ━ половины ширины. По каждому счёту с авансом — своя
+    # секция (ЗП / Аванс / Остаток), данные и формат «к» — как были.
+    main_items: list[tuple[str, str]] = [
+        ("Аванс Вход", _rub(vhod_amount)),
+        ("Дата входа", vhod_date),
+    ]
+    if not table:
+        main_items.append(("Счета с авансом", "нет"))
+    sections: list[str] = [
+        format_card_section(
+            emoji="💰",
+            title="Аванс — история",
+            items=main_items,
+            footer=("Авансовый баланс", _rub(bal_itogo)),
+            total=_rub(ost_zp_itogo),
+            total_label="Остаток в ЗП",
+            width=32,
+        )
+    ]
+    for street, mk, zp, adv_cg, adv_date, bj in table:
+        sections.append(format_card_section(
+            emoji="📋",
+            title=f"{street} {mk} · {adv_date}",
+            items=[
+                ("ЗП", _k(zp)),
+                ("Аванс", _k(adv_cg)),
+                ("Остаток", _k(bj)),
+            ],
+            width=32,
+        ))
+    return format_card(sections)
 
 
 async def build_installer_zp_invoiceok_card(
@@ -5965,42 +5967,24 @@ async def build_installer_zp_invoiceok_card(
         table.append((street, marker, adv_cg, bj))
         sum_bj += bj
 
-    # --- Рендер (<pre>) ---
-    # A1 (user 10.06, вариант «текст слева / числа справа», доужато): объект+метка —
-    # единым блоком СЛЕВА (улица 7 + метка 3 в ФИКС. char-колонках → марк-колонка ровная),
-    # числа (Аванс CG / Остаток BJ) — СПРАВА в узких моноширинных полях. ⚠️ кириллица
-    # улиц в Telegram <pre> НЕ моноширинна → числа выровнены по char-сетке, но возможен
-    # лёгкий пиксель-съезд (feedback_card_telegram_pre_alignment); пиксель-идеал даёт
-    # только раскладка «числа слева / объект справа» (user пока выбрал этот вариант).
-    W_STREET = 7            # улица (как «Этапы работы», _street name_w=7)
-    W_MK = 3                # метка «б/н»/«кр.» — фикс. char-колонка
-    W_LEFT = W_STREET + 1 + W_MK   # 11: улица + пробел + метка
-    W_ADV = 6               # колонка «Аванс» (вмещает заголовок «Аванс»=5 + зазор)
-    W_OST = 8               # колонка «Остаток» (заголовок «Остаток»=7 + ведущий пробел-зазор)
-
-    def _row(left: str, adv: str, ost: str) -> str:
-        return f"{left[:W_LEFT]:<{W_LEFT}s}{adv:>{W_ADV}s}{ost:>{W_OST}s}"
-
-    def _left(street: str, mk: str) -> str:
-        # улица left-align в 7, метка left-align в 3 → метка всегда в одной char-колонке.
-        return f"{street:<{W_STREET}s} {mk:<{W_MK}s}"
-
-    SEP = "━" * 13          # heavy-разделитель (ширина карточки 25 char)
-
-    lines: list[str] = []
-    lines.append(_row("Объект", "Аванс", "Остаток"))
-    lines.append(SEP)
-    if table:
-        for street, mk, adv_cg, bj in table:
-            lines.append(_row(_left(street, mk), _k(adv_cg), _k(bj)))
-    else:
-        lines.append("нет счетов «Счёт ОК»")
-    lines.append(SEP)
+    # --- Рендер эталонного образца (format_card_section, ширина 32) ---
+    # По каждому счёту «Счёт ОК» — две строки: аванс (CG) и остаток к запросу (BJ).
+    # Данные и формат «к» — как были (user 10.06: A1/A2).
+    items: list[tuple[str, str]] = []
+    for street, mk, adv_cg, bj in table:
+        items.append((f"{street} {mk} · Аванс", _k(adv_cg)))
+        items.append((f"{street} {mk} · Остаток", _k(bj)))
+    if not items:
+        items = [("Счета «Счёт ОК»", "нет")]
     # A2 (user 10.06): в строке «Итого» сумма аванса убрана — только Остаток (Σ BJ).
-    lines.append(_row("Итого", "", _k(sum_bj)))
-
-    body = "\n".join(lines)
-    return f"<b>💰  ЗП к запросу — Счёт ОК</b>\n<pre>{body}</pre>"
+    return format_card_section(
+        emoji="💰",
+        title="ЗП к запросу — Счёт ОК",
+        items=items,
+        total=_k(sum_bj),
+        total_label="Итого",
+        width=32,
+    )
 
 
 async def build_deposit_history_card(

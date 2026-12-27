@@ -3147,7 +3147,6 @@ def _build_archive_card(inv: dict) -> str:
     from datetime import date as _date
 
     mgr, lead_name, lead_phone, num = _inst_card_header(inv)
-    text = f"📄 <b>№{num}</b> · 📦 Архив\n\n"
 
     est_total = _calc_est_montazh(inv)  # итог: ×0.67 + 10% для б.н., ×0.95 для кредита
 
@@ -3161,7 +3160,7 @@ def _build_archive_card(inv: dict) -> str:
     if est_total and zp_val:
         delta = zp_val - est_total
         sign = "+" if delta >= 0 else ""
-        delta_str = f"{sign}{delta:,.0f}₽"
+        delta_str = f"{sign}{delta:,.0f}₽".replace(",", " ")
 
     # Сроки: (дата факт конец - дата начало - 3 дня комплектация)
     srok_str = ""
@@ -3183,29 +3182,32 @@ def _build_archive_card(inv: dict) -> str:
     approved = inv.get("zp_installer_approved_at")
     closed_str = str(approved)[:10] if approved else ""
 
-    lines = ["<pre>"]
-    lines.append(f"{'Менеджер':16s} {mgr}")
-    lines.append(f"{'Адрес':16s} {inv.get('object_address', '—')}")
+    # Дизайн — эталон (format_card_section, ширина 32): шапка вне <pre>, поля как были.
+    items: list[tuple[str, str]] = [
+        ("Менеджер", mgr),
+        ("Адрес", card_addr(inv.get("object_address"))),
+    ]
     if lead_name:
-        lines.append(f"{'Клиент':16s} {lead_name}")
-    lines.append('─' * 14)
+        items.append(("Клиент", lead_name))
     if est_total:
-        lines.append(f"{'Монтаж':16s} {est_total:>10,}₽")
+        items.append(("Монтаж", f"{est_total:,.0f} ₽".replace(",", " ")))
     if zp_val:
-        lines.append(f"{'ЗП сумма':16s} {zp_val:>10,.0f}₽")
-    lines.append(f"{'ЗП статус':16s} {zp_lbl}")
+        items.append(("ЗП сумма", f"{zp_val:,.0f} ₽".replace(",", " ")))
+    items.append(("ЗП статус", zp_lbl))
     if delta_str:
-        lines.append(f"{'Дельта':16s} {delta_str:>11s}")
+        items.append(("Дельта", delta_str.replace("₽", " ₽")))
     if start_str:
-        lines.append(f"{'Начало':16s} {start_str}")
+        items.append(("Начало", start_str))
     if end_str:
-        lines.append(f"{'Факт конец':16s} {end_str}")
+        items.append(("Факт конец", end_str))
     if srok_str:
-        lines.append(f"{'Выполнение':16s} {srok_str}")
-    lines.append("</pre>")
-
-    return text + "\n".join(lines)
-    # №174: мёртвый хвост «return text» после return удалён
+        items.append(("Выполнение", srok_str))
+    return format_card_section(
+        emoji="📦",
+        title=f"№{num} · Архив",
+        items=items,
+        width=32,
+    )
 
 
 @router.callback_query(F.data.startswith("instobj:view:"))
@@ -5582,47 +5584,46 @@ async def _build_advance_rows(db: Database, installer_id: int) -> list[dict[str,
 def _render_advance_list(
     rows: list[dict[str, Any]], cart: dict[int, float],
 ) -> tuple[str, Any]:
-    """Текст карточки + клавиатура для Шага 1 (список + корзина)."""
-    # Эталонный <pre> (user 10.06): ВСЕ объекты в ОДНОМ <pre>-блоке (user: «в 1 блок»),
-    # прежний плоский inline с «:»/«|» убран, числа справа моноширинно. Адрес в шапке
-    # объекта укорочен под ширину блока (город отброшен, …); полный адрес — на кнопке.
-    # Кредит-метка «🏦 КРЕДИТ» — ОТДЕЛЬНОЙ строкой под адресом (user 10.06), чтобы
-    # адрес не резался жёстко; показ всем кроме бухгалтерии
-    # (feedback_credit_filter_accounting_only). Поля/расчёты те же.
-    W = 28
+    """Текст карточки + клавиатура для Шага 1 (список + корзина).
 
-    def _mrow(label: str, value: str) -> str:
-        used = 3 + len(label) + len(value)
-        return f"   {label}{' ' * max(1, W - used)}{value}"
-
-    body: list[str] = []
+    Дизайн — эталон (feedback_card_template_standard, format_card_section width=32):
+    сводная секция «Запрос аванса» + секция на каждый объект; поля/расчёты те же.
+    """
     total_base = 0.0
+    for r in rows:
+        total_base += r["plan_base"]
+    cart_total = sum(cart.values())
+    sections: list[str] = [
+        format_card_section(
+            emoji="💸",
+            title="Запрос аванса",
+            items=[
+                ("База к авансу", _fmt_money(total_base)),
+                ("Выбрано", _fmt_money(cart_total)),
+            ],
+            width=32,
+        )
+    ]
     for r in rows:
         cred = bool(r.get("is_credit"))
         addr = _short_addr(r["address"], 24)
-        body.append(f"📍 {addr}")
-        if cred:
-            body.append("   🏦 КРЕДИТ")
-        body.append(_mrow("Монтаж база", _fmt_money(r["plan_base"])))
+        items: list[tuple[str, str]] = [("Монтаж база", _fmt_money(r["plan_base"]))]
         if not cred:
-            body.append(_mrow("+10% итог", _fmt_money(r["plan_total"])))
+            items.append(("+10% итог", _fmt_money(r["plan_total"])))
         if r["deadline"]:
-            body.append(_mrow("Срок", r["deadline"]))
+            items.append(("Срок", r["deadline"]))
         if r["taken"]:
-            body.append(_mrow("Взято", _fmt_money(r["taken"])))
-        body.append("")
-        total_base += r["plan_base"]
-    cart_total = sum(cart.values())
-    body.append("━" * W)
-    body.append("💼 Итого")
-    body.append(_mrow("База к авансу", _fmt_money(total_base)))
-    body.append(_mrow("Выбрано", _fmt_money(cart_total)))
-    body_str = "\n".join(body)
+            items.append(("Взято", _fmt_money(r["taken"])))
+        sections.append(format_card_section(
+            emoji="📍",
+            title=f"{addr}{' 🏦 КРЕДИТ' if cred else ''}",
+            items=items,
+            width=32,
+        ))
     text = (
-        "💸 <b>Запрос аванса</b>\n"
-        "<i>Объекты в работе (ЗП ещё не выплачена). Авансы от базы; "
-        "+10% бонус доплачивается отдельно.</i>\n"
-        f"<pre>{body_str}</pre>"
+        "\n\n".join(sections)
+        + "\n<i>Объекты в работе (ЗП ещё не выплачена). Авансы от базы; "
+        "+10% бонус доплачивается отдельно.</i>"
     )
 
     b = InlineKeyboardBuilder()
@@ -5698,20 +5699,20 @@ async def inst_zp_classic(cb: CallbackQuery, state: FSMContext, db: Database) ->
             kb.button(text="✏️ Изменить сумму", callback_data=f"instzpadj:start:{inv['id']}")
         kb.button(text="⬅️ Назад", callback_data="inst_nav:home")
         kb.adjust(1)
-        text = (
-            f"{zp_icon} <b>№{num}</b> · {zp_label}\n"
-            f"<pre>\n"
-            f"{'Менеджер':16s} {mgr}\n"
-            f"{'Адрес':16s} {inv.get('object_address', '—')}\n"
-        )
+        # Дизайн — эталон (format_card_section, ширина 32); поля/цифры как были.
+        items: list[tuple[str, str]] = [
+            ("Менеджер", mgr),
+            ("Адрес", card_addr(inv.get("object_address"))),
+        ]
         # User-уточнение 2026-05-19: для Игоря всегда показывать обе цифры
         # (база и +10% итог); для кредита 10% не прибавляется — показываем одну.
         if est_total:
             if _is_credit(inv):
-                text += f"{'Монтаж база':16s} {est_base:>10,}₽ (кредит)\n"
+                items.append(("Монтаж база", f"{_fmt_money(est_base)} ₽"))
+                items.append(("Тип", "кредит"))
             else:
-                text += f"{'Монтаж база':16s} {est_base:>10,}₽\n"
-                text += f"{'+10% итог':16s} {est_total:>10,}₽\n"
+                items.append(("Монтаж база", f"{_fmt_money(est_base)} ₽"))
+                items.append(("+10% итог", f"{_fmt_money(est_total)} ₽"))
         # «Долг по счету» = лист Invoices AE (sheets.py cells[30] = O−P−Z−AC):
         # Сумма − Сумма 1пл − Сумма допл − Оконч допл = amount − first_payment_amount
         # − surcharge_amount − final_surcharge_amount. Read-only из БД, формула 1:1 с
@@ -5722,13 +5723,19 @@ async def inst_zp_classic(cb: CallbackQuery, state: FSMContext, db: Database) ->
             - float(inv.get("surcharge_amount") or 0)
             - float(inv.get("final_surcharge_amount") or 0)
         )
-        text += f"{'Долг по счету':16s} {_debt:>10,.0f}₽\n"
+        items.append(("Долг по счету", f"{_fmt_money(_debt)} ₽"))
         if zp_amount and zp_st in ("requested", "approved", "payment_sent", "confirmed"):
             try:
-                text += f"{'ЗП':16s} {float(zp_amount):>10,.0f}₽\n"
+                items.append(("ЗП", f"{_fmt_money(float(zp_amount))} ₽"))
             except (ValueError, TypeError):
                 pass
-        text += f"{'ЗП статус':16s} {zp_label}\n</pre>"
+        items.append(("ЗП статус", zp_label))
+        text = format_card_section(
+            emoji=zp_icon,
+            title=f"№{num} · {zp_label}",
+            items=items,
+            width=32,
+        )
         await cb.message.answer(text, reply_markup=kb.as_markup())  # type: ignore[union-attr]
 
 
@@ -5752,9 +5759,14 @@ async def advance_start_handler(cb: CallbackQuery, state: FSMContext, db: Databa
     rows = await _build_advance_rows(db, user_id)
     if not rows:
         await cb.message.answer(  # type: ignore[union-attr]
-            "📭 Нет объектов в работе для авансирования.\n"
-            "(нужен счёт со статусом монтажа in_work/razmery_ok/invoice_ok "
-            "и план ЗП > 0)",
+            format_card_section(
+                emoji="📭",
+                title="Запрос аванса",
+                items=[("Объектов в работе", "нет")],
+                width=32,
+            )
+            + "\n<i>Нужен счёт со статусом монтажа in_work/razmery_ok/invoice_ok "
+            "и план ЗП &gt; 0.</i>",
         )
         return
     await state.set_state(AdvanceRequestSG.list_invoices)
@@ -5916,8 +5928,16 @@ async def advance_send_handler(
     await state.clear()
     total = sum(a for _, a, _ in items)
     await cb.message.answer(  # type: ignore[union-attr]
-        f"✅ Запрос аванса #{req_id} отправлен ГД.\n"
-        f"Сумма: {_fmt_money(total)} ₽ ({len(items)} объект(ов))",
+        format_card_section(
+            emoji="✅",
+            title="Запрос аванса отправлен ГД",
+            items=[
+                ("Номер", f"#{req_id}"),
+                ("Сумма", f"{_fmt_money(total)} ₽"),
+                ("Объектов", str(len(items))),
+            ],
+            width=32,
+        ),
     )
     # Notify ГД
     gd_id = await resolve_default_assignee(db, config, Role.GD)
@@ -6061,10 +6081,13 @@ async def _send_zp_submenu(message: Message, db: Database, user_id: int, *, edit
     except Exception:
         log.exception("_send_zp_submenu: build_installer_zp_invoiceok_card failed")
         card = "💰 <b>Запрос ЗП</b>"
-    header = (
-        f"{card}"
-        f"\n💸 Депозит: <b>{_fmt_money(deposit_balance)} ₽</b>"
+    depo_card = format_card_section(
+        emoji="💳",
+        title="Депозит",
+        items=[("Баланс", f"{_fmt_money(deposit_balance)} ₽")],
+        width=32,
     )
+    header = f"{card}\n\n{depo_card}"
     # edit=True (возврат из «Мой баланс» по «◀️ Назад») — обновляем то же сообщение,
     # чтобы не плодить меню; фолбэк на answer, если редактировать нельзя.
     if edit:
@@ -6560,29 +6583,39 @@ async def advance_distribute_start(
     open_items = await db.get_open_advance_items_for_installer(user_id)
     candidates = await _build_distribute_candidates(db, user_id)
 
-    lines = [
-        "📋 <b>Распределение аванса</b>",
-        "",
-        f"💼 Текущий долг: <b>{_fmt_money(outstanding)} ₽</b>",
-        f"🔒 Уже привязано к объектам: <b>{_fmt_money(outstanding - unallocated)} ₽</b>",
-        f"🔓 Нераспределённый остаток: <b>{_fmt_money(unallocated)} ₽</b>",
+    # Эталонный образец (format_card_section, ширина 32): карточка-экран + шаг выбора.
+    sections: list[str] = [
+        format_card_section(
+            emoji="📋",
+            title="Распределение аванса",
+            items=[
+                ("Текущий долг", f"{_fmt_money(outstanding)} ₽"),
+                ("Уже привязано", f"{_fmt_money(outstanding - unallocated)} ₽"),
+                ("Не распределено", f"{_fmt_money(unallocated)} ₽"),
+            ],
+            width=32,
+        )
     ]
     if open_items:
-        lines.append("")
-        lines.append("<b>🟡 Открытые привязки (ждут approve ZP):</b>")
+        open_rows: list[tuple[str, str]] = []
         for it in open_items:
             num = it.get("invoice_number") or f"#{it['invoice_id']}"
             kr = " 🏦" if it.get("is_credit") else ""
-            lines.append(f"  • {num}{kr} — {_fmt_money(float(it['amount']))} ₽")
+            open_rows.append((f"{num}{kr}", f"{_fmt_money(float(it['amount']))} ₽"))
+        sections.append(format_card_section(
+            emoji="🟡",
+            title="Открытые привязки — ждут ZP",
+            items=open_rows,
+            width=32,
+        ))
     if not candidates:
-        lines.append("")
-        lines.append("⚠️ Нет действующих объектов для зачёта.")
-        await cb.message.answer("\n".join(lines))  # type: ignore[union-attr]
+        sections.append("⚠️ Нет действующих объектов для зачёта.")
+        await cb.message.answer("\n\n".join(sections))  # type: ignore[union-attr]
         return
 
-    lines.append("")
-    lines.append("<b>Выберите объект для зачёта:</b>")
-    lines.append("<i>🏁 — Счёт End (закрытый объект)</i>")
+    sections.append(
+        "Выберите объект для зачёта:\n<i>🏁 — Счёт End (закрытый объект)</i>"
+    )
     b = InlineKeyboardBuilder()
     for inv in candidates:
         num = inv.get("invoice_number") or f"#{inv['id']}"
@@ -6612,7 +6645,7 @@ async def advance_distribute_start(
     b.adjust(1)
     await state.set_state(AdvanceDistributeSG.pick_invoice)
     await state.update_data(adv_dist_unallocated=unallocated)
-    await cb.message.answer("\n".join(lines), reply_markup=b.as_markup())  # type: ignore[union-attr]
+    await cb.message.answer("\n\n".join(sections), reply_markup=b.as_markup())  # type: ignore[union-attr]
 
 
 @router.callback_query(F.data.startswith("adv_dist:offset_zp:"))
@@ -6636,12 +6669,18 @@ async def advance_distribute_offset_zp(
     num = inv.get("invoice_number") if inv else f"#{invoice_id}"
     await integrations.sync_invoice_row(invoice_id)
     await integrations.sync_advances_journal()
+    res_card = format_card_section(
+        emoji="✅",
+        title="Зачтено",
+        items=[
+            ("Счёт", f"№{num}"),
+            ("Одобренная ЗП", f"{_fmt_money(float(res['zp_amt']))} ₽"),
+            ("Зачтено в аванс", f"{_fmt_money(float(res['offset_amount']))} ₽"),
+        ],
+        width=32,
+    )
     await cb.message.answer(  # type: ignore[union-attr]
-        f"✅ <b>Зачтено</b>\n\n"
-        f"Счёт №{num}: одобренная ЗП "
-        f"<b>{_fmt_money(float(res['zp_amt']))} ₽</b> "
-        f"переведена в зачёт аванса.\n"
-        f"ZP-статус → confirmed (без физической выплаты)."
+        f"{res_card}\n<i>ZP-статус → confirmed (без физической выплаты).</i>"
     )
     # Notify GD
     gd_id = await resolve_default_assignee(db, config, Role.GD)
@@ -6702,14 +6741,22 @@ async def advance_distribute_pick(
     )
     await state.set_state(AdvanceDistributeSG.enter_amount)
     num = inv.get("invoice_number") or f"#{invoice_id}"
-    _base_note = "" if k == 1.0 else " авансом (без надбавки 10%)"
+    card = format_card_section(
+        emoji="📍",
+        title=f"№{num}",
+        items=[
+            ("ЗП согласована", f"{_fmt_money(agreed)} ₽"),
+            ("Остаток ЗП", f"{_fmt_money(remaining)} ₽"),
+            ("Доступно аванса", f"{_fmt_money(unallocated)} ₽"),
+        ],
+        footer=("Максимум к вводу", f"{_fmt_money(int(limit))} ₽"),
+        width=32,
+    )
+    _base_note = "" if k == 1.0 else (
+        "\n<i>Аванс закрывает ЗП без надбавки 10%.</i>"
+    )
     await cb.message.answer(  # type: ignore[union-attr]
-        f"📍 <b>{num}</b>\n"
-        f"Согласованная ЗП-монтаж: <b>{_fmt_money(agreed)} ₽</b>\n"
-        f"Остаток к закрытию{_base_note}: <b>{_fmt_money(remaining)} ₽</b>\n"
-        f"Доступно аванса: <b>{_fmt_money(unallocated)} ₽</b>\n"
-        f"Максимум к вводу: <b>{_fmt_money(int(limit))} ₽</b>\n\n"
-        f"Введите сумму к применению (₽):"
+        f"{card}{_base_note}\n\nВведите сумму к применению (₽):"
     )
 
 
@@ -6754,14 +6801,22 @@ async def advance_distribute_amount(
     await integrations.sync_invoice_row(invoice_id)
     await integrations.sync_advances_journal()
     _rem = float(res.get("remaining") or 0)
-    _tail = (
-        "✅ ЗП по счёту закрыта авансом полностью."
+    _res_item = (
+        ("ЗП по счёту", "закрыта")
         if res.get("full_closed")
-        else f"Остаток ЗП по счёту: <b>{_fmt_money(_rem)} ₽</b>."
+        else ("Остаток ЗП", f"{_fmt_money(_rem)} ₽")
     )
-    await message.answer(
-        f"✅ Применено <b>{_fmt_money(val)} ₽</b> аванса к счёту №{num}.\n{_tail}"
+    res_card = format_card_section(
+        emoji="✅",
+        title="Аванс применён",
+        items=[
+            ("Счёт", f"№{num}"),
+            ("Применено", f"{_fmt_money(val)} ₽"),
+            _res_item,
+        ],
+        width=32,
     )
+    await message.answer(res_card)
     gd_id = await resolve_default_assignee(db, config, Role.GD)
     if gd_id:
         _closed = " (ЗП закрыта полностью)" if res.get("full_closed") else ""
@@ -6811,8 +6866,7 @@ async def installer_withdraw_start(
     await state.set_state(InstallerWithdrawSG.enter_amount)
     await state.update_data(withdraw_balance=balance)
     await cb.message.answer(  # type: ignore[union-attr]
-        f"💸 <b>Расход с депозита</b>\n"
-        f"Доступно: <b>{_fmt_money(balance)} ₽</b>\n\n"
+        f"{format_card_section('💸', 'Расход с депозита', items=[('Доступно', f'{_fmt_money(balance)} ₽')], width=32)}\n\n"
         f"Введите сумму расхода (₽, ≤ {_fmt_money(balance)}):",
     )
 
@@ -6913,14 +6967,18 @@ async def _installer_withdraw_show_confirm(
     b.button(text="❌ Отмена", callback_data="inst_withdraw:cancel")
     b.adjust(1)
     await state.set_state(InstallerWithdrawSG.confirm)
-    text = (
-        f"💸 <b>Подтвердите расход</b>\n\n"
-        f"Сумма: <b>{_fmt_money(amount)} ₽</b>\n"
-        f"Комментарий: {comment}\n"
-        f"Чек: {receipt_str}\n\n"
-        f"Баланс депозита: {_fmt_money(balance_before)} ₽ → "
-        f"<b>{_fmt_money(balance_after)} ₽</b>"
+    card = format_card_section(
+        emoji="💸",
+        title="Подтвердите расход",
+        items=[
+            ("Сумма", f"{_fmt_money(amount)} ₽"),
+            ("Чек", receipt_str),
+            ("Депозит", f"{_fmt_money(balance_before)} ₽"),
+        ],
+        footer=("Останется", f"{_fmt_money(balance_after)} ₽"),
+        width=32,
     )
+    text = f"{card}\nКомментарий: {comment}"
     if hasattr(target, "answer"):
         await target.answer(text, reply_markup=b.as_markup())  # type: ignore[union-attr]
 
@@ -6961,9 +7019,16 @@ async def installer_withdraw_confirm(
     except Exception as e:
         log.warning("sync_advances_journal failed after withdraw: %s", e)
     await cb.message.answer(  # type: ignore[union-attr]
-        f"✅ Расход #{req_id} зафиксирован.\n"
-        f"Сумма: <b>{_fmt_money(amount)} ₽</b>\n"
-        f"Остаток депозита: <b>{_fmt_money(new_balance)} ₽</b>",
+        format_card_section(
+            emoji="✅",
+            title="Расход зафиксирован",
+            items=[
+                ("Номер", f"#{req_id}"),
+                ("Сумма", f"{_fmt_money(amount)} ₽"),
+                ("Остаток депозита", f"{_fmt_money(new_balance)} ₽"),
+            ],
+            width=32,
+        ),
     )
     # Notify ГД: текст + пересылка чека (если есть).
     gd_id = await resolve_default_assignee(db, config, Role.GD)
@@ -7030,10 +7095,14 @@ async def installer_depo_to_adv_start(
         return
     await state.set_state(InstallerDepoToAdvSG.enter_amount)
     await state.update_data(depo_to_adv_balance=depo)
+    card = format_card_section(
+        emoji="↔️",
+        title="Перевод Депозит → Аванс",
+        items=[("Депозит", f"{_fmt_money(depo)} ₽")],
+        width=32,
+    )
     await cb.message.answer(  # type: ignore[union-attr]
-        f"↔️ <b>Перевод Депозит → Аванс</b>\n"
-        f"Депозит: <b>{_fmt_money(depo)} ₽</b>\n\n"
-        f"Введите сумму перевода (₽, ≤ {_fmt_money(depo)}):\n"
+        f"{card}\n\nВведите сумму перевода (₽, ≤ {_fmt_money(depo)}):\n"
         f"<i>Переведённые деньги попадут в advance — сможете распределить по счетам.</i>",
     )
 
@@ -7066,12 +7135,20 @@ async def installer_depo_to_adv_amount(
     b.button(text="✅ Подтвердить", callback_data="inst_depo_to_adv:confirm")
     b.button(text="❌ Отмена", callback_data="inst_depo_to_adv:cancel")
     b.adjust(1)
+    card = format_card_section(
+        emoji="↔️",
+        title="Подтвердите перевод",
+        items=[
+            ("Сумма перевода", f"{_fmt_money(amount)} ₽"),
+            ("Депозит сейчас", f"{_fmt_money(depo)} ₽"),
+            ("Депозит станет", f"{_fmt_money(max(0, depo - amount))} ₽"),
+            ("Аванс сейчас", f"{_fmt_money(advance_now)} ₽"),
+            ("Аванс станет", f"{_fmt_money(advance_now + amount)} ₽"),
+        ],
+        width=32,
+    )
     await message.answer(
-        f"↔️ <b>Подтвердите перевод</b>\n\n"
-        f"Сумма: <b>{_fmt_money(amount)} ₽</b>\n\n"
-        f"💸 Депозит: {_fmt_money(depo)} → <b>{_fmt_money(max(0, depo - amount))} ₽</b>\n"
-        f"💰 Аванс: {_fmt_money(advance_now)} → <b>{_fmt_money(advance_now + amount)} ₽</b>\n\n"
-        f"<i>Перевод односторонний — обратно вернуть нельзя.</i>",
+        f"{card}\n<i>Депозит → Аванс; перевод односторонний — обратно вернуть нельзя.</i>",
         reply_markup=b.as_markup(),
     )
 
@@ -7108,10 +7185,17 @@ async def installer_depo_to_adv_confirm(
     except Exception as e:
         log.warning("sync_advances_journal failed after depo_to_adv: %s", e)
     await cb.message.answer(  # type: ignore[union-attr]
-        f"✅ Перевод #{req_id} выполнен.\n"
-        f"Сумма: <b>{_fmt_money(amount)} ₽</b>\n\n"
-        f"💸 Депозит: <b>{_fmt_money(new_depo)} ₽</b>\n"
-        f"💰 Аванс: <b>{_fmt_money(new_adv)} ₽</b>",
+        format_card_section(
+            emoji="✅",
+            title="Перевод выполнен",
+            items=[
+                ("Номер", f"#{req_id}"),
+                ("Сумма", f"{_fmt_money(amount)} ₽"),
+                ("Депозит", f"{_fmt_money(new_depo)} ₽"),
+                ("Аванс", f"{_fmt_money(new_adv)} ₽"),
+            ],
+            width=32,
+        ),
     )
     # Notify ГД (informational).
     gd_id = await resolve_default_assignee(db, config, Role.GD)
