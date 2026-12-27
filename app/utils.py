@@ -6053,14 +6053,14 @@ async def build_deposit_history_card(
         if rt == "deposit":
             label = "Пополнение" + (" (ГД)" if r.get("initiator") == "gd" else "")
             if cmt:
-                label += f" · {cmt[:18]}"
+                label += f" · {cmt}"
             events.append((ts, "+", float(r.get("total_amount") or 0), label))
         elif rt == "transfer_depo_to_adv":
             events.append((ts, "−", float(r.get("total_amount") or 0), "Перевод → Аванс"))
         else:  # withdraw
             label = "Расход"
             if cmt:
-                label += f" · {cmt[:18]}"
+                label += f" · {cmt}"
             if r.get("payment_file_id"):
                 label += " 📎"
             events.append((ts, "−", float(r.get("total_amount") or 0), label))
@@ -6071,10 +6071,38 @@ async def build_deposit_history_card(
 
     events.sort(key=lambda e: (e[0] or ""), reverse=True)  # новые сверху
 
+    def _wrap_text(text: str, max_len: int) -> list[str]:
+        words = str(text or "").split()
+        lines: list[str] = []
+        cur = ""
+        for w in words:
+            while len(w) > max_len:
+                if cur:
+                    lines.append(cur)
+                    cur = ""
+                lines.append(w[:max_len])
+                w = w[max_len:]
+            if not w:
+                continue
+            if not cur:
+                cur = w
+            elif len(cur) + 1 + len(w) <= max_len:
+                cur += " " + w
+            else:
+                lines.append(cur)
+                cur = w
+        if cur:
+            lines.append(cur)
+        return lines
+
     move_items: list[tuple[str, str]] = []
     for ts, sign, amt, label in events:
         arrow = "⬆️" if sign == "+" else "⬇️"
-        move_items.append((f"{_dd(ts)} {arrow}", f"{sign}{_rub(amt)} {label}".strip()))
+        move_items.append((f"{_dd(ts)} {arrow}", f"{sign}{_rub(amt)}"))
+        desc = (label or "").strip()
+        if desc:
+            for chunk in _wrap_text(desc, 26):
+                move_items.append((f"↳ {chunk}", ""))
     if not move_items:
         move_items = [("—", "пока нет операций")]
 
