@@ -2207,7 +2207,7 @@ def format_installer_sync_card(metrics: dict[str, Any]) -> str:
 
     return (
         "<b><i>Т в о я   А т м о с ф е р а</i></b>\n\n"
-        + format_card([_short(s) for s in sections])
+        + format_card(sections)
     )
 
 
@@ -6085,7 +6085,6 @@ async def build_deposit_history_card(
         total=bal_s,
         footer=("Баланс Итого", bal_s),
         width=32,
-        compact=True,
     )
 
 
@@ -6427,7 +6426,7 @@ def fmt_task_card(
             emoji="📋",
             title=ttype,
             items=main_items,
-            compact=True,
+            width=32,
         )
     )
 
@@ -6435,7 +6434,7 @@ def fmt_task_card(
     if payload_items:
         sections.append(
             format_card_section(
-                emoji="📦", title="Детали", items=payload_items, compact=True
+                emoji="📦", title="Детали", items=payload_items, width=32
             )
         )
 
@@ -6729,7 +6728,7 @@ async def build_task_reminder_card(
     # Параметр project оставлен в сигнатуре: его передают ОБА вызова в
     # reminders.py, и правка сигнатуры тронула бы петлю напоминаний ради
     # косметики.
-    sections = [format_card_section(emoji="📋", title=title, items=items, compact=True)]
+    sections = [format_card_section(emoji="📋", title=title, items=items, width=32)]
     return format_card(sections)
 
 
@@ -6844,7 +6843,7 @@ async def build_manager_task_card(
     # (суть уже в шапке «Что сделать», номер получателю ни о чём не говорил).
     _task_title = task_type_label(ttype) or "Задача"
     sections.append(
-        format_card_section(emoji="📋", title=_task_title, items=task_items, compact=True)
+        format_card_section(emoji="📋", title=_task_title, items=task_items, width=32)
     )
 
     # 📋 Счёт
@@ -6862,7 +6861,7 @@ async def build_manager_task_card(
         inv_items.append(("Долг", fmt_money(debt)))
     inv_total = "🏦 Кредит" if (is_credit and status not in ("ended", "rejected")) else None
     sections.append(
-        format_card_section(emoji="📋", title=f"Счёт №{num}", items=inv_items, total=inv_total, compact=True)
+        format_card_section(emoji="📋", title=f"Счёт №{num}", items=inv_items, total=inv_total, width=32)
     )
 
     # 💰 Что оплачивается (специфика задачи из payload)
@@ -6886,7 +6885,7 @@ async def build_manager_task_card(
         pay_items.append(("Способ", html.quote(str(payload["payment_method"]))))
     if pay_items:
         sections.append(
-            format_card_section(emoji="💰", title="Что оплачивается", items=pay_items, compact=True)
+            format_card_section(emoji="💰", title="Что оплачивается", items=pay_items, width=32)
         )
 
     # 📦 Услуги/материалы — список категорий (дедуп) + поставщики, без сумм по позициям.
@@ -6907,13 +6906,15 @@ async def build_manager_task_card(
         if sup and sup not in cat_suppliers[lbl]:
             cat_suppliers[lbl].append(sup)
     if cat_suppliers:
-        mat_lines: list[str] = []
+        mat_items: list[tuple[str, str]] = []
         for lbl, sups in cat_suppliers.items():
-            line = f"   • {html.quote(lbl)}"
             if sups:
-                line += f" — {html.quote(', '.join(sups))}"
-            mat_lines.append(line)
-        sections.append("<b>📦  Услуги / материалы</b>\n<pre>" + "\n".join(mat_lines) + "</pre>")
+                mat_items.append((html.quote(lbl), html.quote(', '.join(sups))))
+            else:
+                mat_items.append((html.quote(lbl), "—"))
+        sections.append(format_card_section(
+            emoji="📦", title="Услуги / материалы", items=mat_items, width=32,
+        ))
 
     body = format_card(sections)
 
@@ -7019,7 +7020,7 @@ async def build_manager_task_open_card(
             continue
         items.append((k, v))
 
-    section = format_card_section(emoji="📋", title=title, items=items, compact=True)
+    section = format_card_section(emoji="📋", title=title, items=items, width=32)
     return format_card([section])
 
 
@@ -7066,4 +7067,4 @@ def fmt_payment_details_card(payload: dict[str, Any], object_address: str = "") 
 
     if not items:
         return ""
-    return format_card_section(emoji="📦", title="Детали", items=items, compact=True)
+    return format_card_section(emoji="📦", title="Детали", items=items, width=32)

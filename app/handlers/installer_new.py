@@ -2129,17 +2129,23 @@ def _instcal_screen(
     Owner 02.12: без строки перечисления под списком и без ✅/❌ в подсказке."""
     works = works or {}
     days = _instcal_days()
-    lines = []
+    items: list[tuple[str, str]] = []
     for o in objs:
         addr = _instcal_short_address(o.get("object_address") or o.get("address") or "")
         icons = _instcal_obj_icons(o)
-        lines.append(f"{nums[str(o['id'])]}. {addr}" + (f" {icons}" if icons else ""))
-    obj_lines = "\n".join(lines)
+        items.append((f"{nums[str(o['id'])]}.", addr + (f" {icons}" if icons else "")))
+    if not items:
+        items = [("Объекты", "нет")]
     span = f"{days[0].strftime('%d.%m')}–{days[-1].strftime('%d.%m.%Y')}"
-    title = f"🗓  Мой календарь · {span}"
-    legend = "<i>🔩 металл · 🔷 стекло</i>"
-    hint = "<i>Отметь дни → 💾 Сохранить</i>"
-    return f"<b>{title}</b>\n{obj_lines}\n{legend}\n{hint}"
+    return format_card_section(
+        emoji="🗓",
+        title=f"Мой календарь · {span}",
+        items=items,
+        footer=("🔩 металл", "🔷 стекло"),
+        total="💾 Сохранить",
+        total_label="Отметь дни",
+        width=32,
+    )
 
 
 def _instcal_kb(
@@ -2633,7 +2639,7 @@ async def _instcal_notify(
     30.11): Игорь + ГД + РП получают её при подтверждении — кроме самого
     подтверждающего. Карточка эталонного дизайна: объект, № счёта, адрес,
     числа, на которые намечен монтаж."""
-    rows = []
+    objs_with_days: list[tuple[str, str, list[str]]] = []
     for o in objs:
         oid = o["id"]
         days = sorted(iso for iso, ids in day_map.items() if oid in ids)
@@ -2641,18 +2647,23 @@ async def _instcal_notify(
             continue
         num = o["invoice_number"] or f"#{oid}"
         addr = card_addr(o.get("object_address") or o.get("address") or "")
-        days_view = ", ".join(
-            date.fromisoformat(x).strftime("%d.%m.%Y") for x in days
-        )
-        rows.append(f"  {num} · {addr[:24]}\n  → {days_view}")
-    if not rows:
+        dates = [date.fromisoformat(x).strftime("%d.%m.%Y") for x in days]
+        objs_with_days.append((str(num), addr, dates))
+    if not objs_with_days:
         return
-    text = format_card_section(
+    sections = [format_card_section(
         emoji="🗓", title="Дни монтажа зафиксированы",
-        items=[("🔨 Объектов", str(len(rows)))],
+        items=[("🔨 Объектов", str(len(objs_with_days)))],
         total="Календарь монтажей",
         total_label="Подробнее",
-    ) + "\n<pre>" + "\n".join(rows) + "</pre>"
+        width=32,
+    )]
+    for num_s, addr_s, dates in objs_with_days:
+        day_items = [(f"День {i + 1}", d) for i, d in enumerate(dates)]
+        sections.append(format_card_section(
+            emoji="📋", title=f"№{num_s} · {addr_s}", items=day_items, width=32,
+        ))
+    text = "\n\n".join(sections)
     recipients: set[int] = set()
     try:
         for u in await db.list_users(limit=1000):
@@ -2749,10 +2760,9 @@ async def installer_calendar_confirm(
             except Exception as e:
                 log.warning("instcal: write_igor_days failed: %s", e)
             sheets_all_ok = sheets_all_ok and sheet_ok
-        days_view = ", ".join(
-            date.fromisoformat(x).strftime("%d.%m") for x in days
-        ) or "—"
-        rows.append(f"  {nums[str(oid)]}. {num or oid} — {days_view}")
+        dates = [date.fromisoformat(x).strftime("%d.%m") for x in days]
+        addr = card_addr(o.get("object_address") or o.get("address") or "")
+        rows.append((str(num or oid), addr, dates or ["—"]))
 
     if any_sheets:
         organizer = "записан" if sheets_all_ok else "частично"
@@ -2764,14 +2774,20 @@ async def installer_calendar_confirm(
             ("🔨 Объектов", str(len(objs))),
             ("🗓 Дней занято", str(len(day_map))),
             ("📊 Органайзер", organizer),
+            ("💾 Записано", "Лист + БД бота"),
         ],
-        total="Лист «Органайзер Игорь» + БД бота",
-        total_label="Фиксация",
+        width=32,
     )
+    sections = [screen]
+    for num_s, addr_s, dates in rows:
+        day_items = [(f"День {i + 1}", d) for i, d in enumerate(dates)]
+        sections.append(format_card_section(
+            emoji="📋", title=f"№{num_s} · {addr_s}", items=day_items, width=32,
+        ))
     if cb.message:  # type: ignore[union-attr]
         try:
             await cb.message.edit_text(  # type: ignore[union-attr]
-                screen + "\n<pre>" + "\n".join(rows) + "</pre>")
+                "\n\n".join(sections))
         except Exception:
             await cb.message.answer(screen)  # type: ignore[union-attr]
     await _instcal_notify(notifier, db, cb.from_user.id, objs, day_map, nums)
@@ -2805,8 +2821,14 @@ async def installer_readiness_snooze(cb: CallbackQuery, db: Database) -> None:
     if cb.message:  # type: ignore[union-attr]
         try:
             await cb.message.edit_text(  # type: ignore[union-attr]
-                "🕓 Отложено. Напомню на следующей синхронизации (завтра в 9:00), "
-                "если дата монтажа не будет внесена.")
+                format_card_section(
+                    emoji="🕓", title="Отложено",
+                    items=[
+                        ("Напоминание", "завтра в 9:00"),
+                        ("Когда", "если дата не внесена"),
+                    ],
+                    width=32,
+                ))
         except Exception as e:
             log.warning("instcal_ready snooze: edit_text failed: %s", e)
 
@@ -3056,14 +3078,13 @@ def _build_inst_detail_card(
             else (_f(agreed_amt) if agreed_amt > 0 else (_f(est_total) if est_total else None))
         )
 
-    return _short(format_card_section(
+    return format_card_section(
         emoji="📄",
         title=f"№{num} · {stage_lbl}{credit_suffix}",
         items=items,
         total=total,
-        width=W,
-        compact=True,
-    ))
+        width=32,
+    )
 
 
 def _build_archive_stats(invoices: list[dict]) -> str:
@@ -3132,14 +3153,13 @@ def _build_archive_stats(invoices: list[dict]) -> str:
         ("Сроки", f"✅ {on_time} · 🔴 {late}"),
     ]
 
-    return _short(format_card_section(
+    return format_card_section(
         emoji="📊",
         title="Статистика",
         items=items,
         total=_f(_sum_total(year_inv)),
-        width=W,
-        compact=True,
-    ))
+        width=32,
+    )
 
 
 def _build_archive_card(inv: dict) -> str:
@@ -3417,25 +3437,23 @@ def _gd_zp_request_card(
             sign = "+" if diff >= 0 else "−"
             footer = ("Разница", f"{sign}{_f(abs(diff))}")
 
-    card = _short(format_card_section(
+    c = (comment or "").strip()
+    if c and c != "—":
+        items.append(("Комментарий", c))
+    if initiator:
+        items.append(("От", f"{initiator} (монтажник)"))
+    if _is_credit(inv):
+        items.append(("Оплата", "🏦 кредитный счёт"))
+
+    card = format_card_section(
         emoji="💰",
         title="Запрос ЗП монтажника",
         items=items,
         total=total,
         footer=footer,
-        width=W,
-        compact=True,
-    ))
-
-    tail = ""
-    if _is_credit(inv):
-        tail += "\n🏦 <b>⚠️ КРЕДИТНЫЙ СЧЁТ</b>"
-    if initiator:
-        tail += f"\n👤 От: {initiator} (монтажник)"
-    c = (comment or "").strip()
-    if c and c != "—":
-        tail += f"\n💬 {c}"
-    return card + tail
+        width=32,
+    )
+    return card
 
 
 # Оплата каких затрат поднимает ЗП монтаж наёмникам (owner 07.08). Стекло и доп.
@@ -4016,7 +4034,7 @@ async def zpadj_start(cb: CallbackQuery, state: FSMContext, db: Database) -> Non
         footer = (f"К выплате{pct_note}", _f(remainder))
     card = format_card_section(
         emoji="💰", title="Запрос ЗП", items=items,
-        footer=footer, width=32, compact=True,
+        footer=footer, width=32,
     )
     # C/D (user 2026-06-18): комментарий БОЛЬШЕ не обязателен на старте.
     # Два пути: «Запросить остаток» (1 тап → подтверждение, comment="") ИЛИ
@@ -4054,7 +4072,7 @@ def _build_zpadj_confirm_text(data: dict[str, Any]) -> str:
     items.append(("Вложений", str(att_count)))
     return format_card_section(
         emoji="📋", title="Подтверждение запроса ЗП", items=items,
-        footer=("Итого к выплате", _f(total)), width=32, compact=True,
+        footer=("Итого к выплате", _f(total)), width=32,
     )
 
 
@@ -4350,7 +4368,7 @@ async def zpadj_finalize(
             emoji="✅", title="Запрос ЗП отправлен ГД",
             items=[("Счёт", f"№{inv_number}")],
             footer=("Сумма", f"{float(total):,.0f}₽".replace(",", " ")),
-            width=32, compact=True,
+            width=32,
         ),
     )
 
@@ -4778,14 +4796,13 @@ async def installer_work_view_card(
     if comment and set(comment) - set("-—–_. "):
         items.append(("Комментарий", comment))
 
-    text = _short(format_card_section(
+    text = format_card_section(
         emoji="🔨",
         title=f"В работу: №{inv_num}",
         items=items,
         total=None,
         width=32,
-        compact=True,
-    ))
+    )
 
     b = InlineKeyboardBuilder()
     # Подпись = что запишется (ТЗ §3.2): при paid_prev>0 кнопка дописывает долю
@@ -4995,14 +5012,13 @@ async def installer_price_input(
         items.append(("Монтаж", _f(base_disp)))
         items.append(("Монтаж+10%", _f(agreed)))
 
-    card = _short(format_card_section(
+    card = format_card_section(
         emoji="🔨",
         title=f"Согласование: №{inv.get('invoice_number') or invoice_id}",
         items=items,
         total=_f(agreed),
         width=32,
-        compact=True,
-    ))
+    )
 
     b = InlineKeyboardBuilder()
     b.button(
@@ -5221,14 +5237,13 @@ def _build_inst_zp_card(inv: dict) -> str:
 
     total = _f(zp_val) if zp_val else (_f(est_total) if est_total else None)
 
-    return _short(format_card_section(
+    return format_card_section(
         emoji=zp_icon,
         title=f"№{num} · {zp_label}{credit_suffix}",
         items=items,
         total=total,
-        width=W,
-        compact=True,
-    ))
+        width=32,
+    )
 
 
 def _build_inst_zp_summary(
@@ -5435,7 +5450,7 @@ async def installer_zp_amount(message: Message, state: FSMContext, db: Database)
         emoji="💰", title="Подтверждение запроса ЗП",
         items=[("Счёт", f"№{inv_num}")],
         footer=("ЗП к выплате", f"{float(amount):,.0f}₽".replace(",", " ")),
-        width=32, compact=True,
+        width=32,
     )
     await message.answer(
         card + "\n\nОтправить запрос ГД?",
@@ -5500,11 +5515,14 @@ async def installer_zp_confirm(
         if inv:
             zp_card = _gd_zp_request_card(inv, float(amount), initiator=initiator)
         else:
-            zp_card = (
-                f"💰 <b>Запрос ЗП монтажника</b>\n"
-                f"👤 От: {initiator}\n"
-                f"🔢 Счёт: №{inv_number}\n"
-                f"💵 Сумма: {amount:,.0f}₽"
+            zp_card = format_card_section(
+                emoji="💰", title="Запрос ЗП монтажника",
+                items=[
+                    ("От", f"{initiator} (монтажник)"),
+                    ("Счёт", f"№{inv_number}"),
+                ],
+                footer=("Сумма", f"{amount:,.0f}₽".replace(",", " ")),
+                width=32,
             )
         await notifier.safe_send(int(gd_id), zp_card, reply_markup=b.as_markup())
         await refresh_recipient_keyboard(notifier, db, config, int(gd_id))
@@ -5515,7 +5533,7 @@ async def installer_zp_confirm(
             emoji="✅", title="Запрос ЗП отправлен ГД",
             items=[("Счёт", f"№{inv_number}")],
             footer=("Сумма", f"{float(amount):,.0f}₽".replace(",", " ")),
-            width=32, compact=True,
+            width=32,
         ),
     )
 
