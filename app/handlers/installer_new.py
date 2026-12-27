@@ -6533,6 +6533,9 @@ async def _build_distribute_candidates(
       (1) approved-ZP (есть open advance item с этого invoice — спец-кнопка
           «Зачесть сразу»).
       (2) in_work / invoice_ok с активным монтажом — для распределения.
+      (3) ЗАКРЫТЫЕ объекты (owner 27.12): status='ended' или montazh_stage='invoice_end'
+          — любой статус ЗП (включая confirmed/payment_sent): списание аванса в счёт
+          закрытого объекта.
     """
     cur = await db.conn.execute(
         "SELECT id, invoice_number, object_address, is_credit, "
@@ -6544,12 +6547,20 @@ async def _build_distribute_candidates(
         # закрыть авансом всю объединённую сумму.
         "       COALESCE(montazh_agreed_amount, 0) "
         "         - COALESCE(montazh_paid_prev, 0) AS agreed, "
+        "       COALESCE(montazh_adv_prev, 0) AS adv_prev, "
+        "       COALESCE((SELECT SUM(ai.amount) FROM installer_advance_items ai "
+        "                 WHERE ai.invoice_id = invoices.id), 0) AS taken_raw, "
         "       status "
         "FROM invoices "
         "WHERE assigned_to = ? "
         "  AND status IN ('in_progress', 'paid', 'credit', 'ended') "
-        "  AND zp_installer_status IN ('not_requested', 'requested', 'approved') "
+        "  AND ("
+        "        zp_installer_status IN ('not_requested', 'requested', 'approved') "
+        "        OR ((status = 'ended' OR montazh_stage = 'invoice_end') "
+        "            AND zp_installer_status IN ('confirmed', 'payment_sent'))"
+        "      ) "
         "ORDER BY "
+        "  CASE WHEN status = 'ended' OR montazh_stage = 'invoice_end' THEN 1 ELSE 0 END, "
         "  CASE WHEN zp_installer_status = 'approved' THEN 0 ELSE 1 END, "
         "  id DESC",
         (installer_id,),
@@ -6617,11 +6628,13 @@ async def advance_distribute_start(
         "Выберите объект для зачёта:\n<i>🏁 — Счёт End (закрытый объект)</i>"
     )
     b = InlineKeyboardBuilder()
+    _btn_count = 0
     for inv in candidates:
         num = inv.get("invoice_number") or f"#{inv['id']}"
         kr = "🏦" if inv["is_credit"] else "bn"
-        # 🏁 для ended invoices (TZ tingly-twirling-whistle).
-        end_marker = "🏁 " if inv.get("status") == "ended" else ""
+        # 🏁 для ended / invoice_end (закрытый объект, owner 27.12).
+        _closed = inv.get("status") == "ended" or inv.get("montazh_stage") == "invoice_end"
+        end_marker = "🏁 " if _closed else ""
         # approved-ZP → спец-кнопка «✅ Зачесть сразу X ₽»
         if inv["zp_installer_status"] == "approved" and inv["open_advance"] > 0:
             zp = float(inv["zp_amt"])
@@ -6629,18 +6642,32 @@ async def advance_distribute_start(
                 text=f"✅ {end_marker}{num} {kr} • Зачесть ZP {_fmt_money(zp)} ₽",
                 callback_data=f"adv_dist:offset_zp:{inv['id']}",
             )
+            _btn_count += 1
         else:
-            # in_work/invoice_ok → мгновенное применение аванса в счёт ЗП-монтаж.
-            # ТЗ 2026-06-04: кандидат только если счёт взят В РАБОТУ И ЗП-монтаж согласована.
+            # in_work/invoice_ok/закрытый → мгновенное применение аванса в счёт ЗП.
             agreed = float(inv.get("agreed") or 0)
+            if agreed <= 0 and _closed:
+                agreed = float(inv.get("zp_amt") or 0)
             if agreed <= 0:
                 continue
-            if inv.get("montazh_stage") not in ("in_work", "razmery_ok", "invoice_ok"):
+            if not _closed and inv.get("montazh_stage") not in (
+                "in_work", "razmery_ok", "invoice_ok"
+            ):
+                continue
+            k = 1.0 if _is_credit(inv) else 1.10
+            taken = max(0.0, float(inv.get("taken_raw") or 0) - float(inv.get("adv_prev") or 0))
+            remaining = (agreed - taken * k) / k
+            if remaining <= 0.001:
                 continue
             b.button(
                 text=f"📍 {end_marker}{num} {kr} • ЗП-монтаж {_fmt_money(agreed)} ₽",
                 callback_data=f"adv_dist:pick:{inv['id']}",
             )
+            _btn_count += 1
+    if _btn_count == 0:
+        sections.append("⚠️ Нет объектов с остатком ЗП для зачёта.")
+        await cb.message.answer("\n\n".join(sections))  # type: ignore[union-attr]
+        return
     b.button(text="❌ Закрыть", callback_data="adv_dist:cancel")
     b.adjust(1)
     await state.set_state(AdvanceDistributeSG.pick_invoice)
@@ -6716,6 +6743,17 @@ async def advance_distribute_pick(
     # объединённая сумма; аванс прошлой группы уже внутри paid_prev — см. _advance_raw_cur.
     agreed = float(inv.get("montazh_agreed_amount") or 0) - float(
         inv.get("montazh_paid_prev") or 0)
+    _closed = inv.get("status") == "ended" or inv.get("montazh_stage") == "invoice_end"
+    if agreed <= 0 and _closed:
+        agreed = float(inv.get("zp_installer_amount") or 0)
+    if not _closed and inv.get("montazh_stage") not in (
+        "in_work", "razmery_ok", "invoice_ok"
+    ):
+        await cb.message.answer(  # type: ignore[union-attr]
+            "⚠️ Счёт ещё не взят в работу — аванс по нему недоступен."
+        )
+        await state.clear()
+        return
     taken = await _advance_raw_cur(db, inv)
     # Аванс гасит ЗП БЕЗ надбавки (owner 13.10): у б/н agreed уже с +10%, поэтому
     # закрыть авансом можно остаток базы = (agreed − аванс×1.10) / 1.10. Кредит — 1:1.
@@ -6745,7 +6783,7 @@ async def advance_distribute_pick(
         emoji="📍",
         title=f"№{num}",
         items=[
-            ("ЗП согласована", f"{_fmt_money(agreed)} ₽"),
+            ("ЗП по счёту" if _closed else "ЗП согласована", f"{_fmt_money(agreed)} ₽"),
             ("Остаток ЗП", f"{_fmt_money(remaining)} ₽"),
             ("Доступно аванса", f"{_fmt_money(unallocated)} ₽"),
         ],
@@ -6801,16 +6839,20 @@ async def advance_distribute_amount(
     await integrations.sync_invoice_row(invoice_id)
     await integrations.sync_advances_journal()
     _rem = float(res.get("remaining") or 0)
-    _res_item = (
-        ("ЗП по счёту", "закрыта")
-        if res.get("full_closed")
-        else ("Остаток ЗП", f"{_fmt_money(_rem)} ₽")
-    )
+    _closed_obj = bool(res.get("closed_object"))
+    _zp_paid = bool(res.get("zp_already_paid"))
+    if _zp_paid:
+        _bal_after = float(await db.get_advance_outstanding_unallocated(user_id))
+        _res_item = ("Остаток аванса", f"{_fmt_money(_bal_after)} ₽")
+    elif res.get("full_closed"):
+        _res_item = ("ЗП по счёту", "закрыта")
+    else:
+        _res_item = ("Остаток ЗП", f"{_fmt_money(_rem)} ₽")
     res_card = format_card_section(
         emoji="✅",
         title="Аванс применён",
         items=[
-            ("Счёт", f"№{num}"),
+            ("Счёт", f"№{num}" + (" 🏁" if _closed_obj else "")),
             ("Применено", f"{_fmt_money(val)} ₽"),
             _res_item,
         ],
@@ -6819,7 +6861,12 @@ async def advance_distribute_amount(
     await message.answer(res_card)
     gd_id = await resolve_default_assignee(db, config, Role.GD)
     if gd_id:
-        _closed = " (ЗП закрыта полностью)" if res.get("full_closed") else ""
+        if _zp_paid:
+            _closed = " (закрытый объект, ЗП уже выплачена)"
+            _gd_tail = f"Остаток аванса: {_fmt_money(_bal_after)} ₽."
+        else:
+            _closed = " (ЗП закрыта полностью)" if res.get("full_closed") else ""
+            _gd_tail = f"Остаток ЗП: {_fmt_money(_rem)} ₽."
         _inst = await db.get_user_optional(user_id)
         _inst_name = getattr(_inst, "full_name", None) or user_id
         await notifier.safe_send(
@@ -6828,7 +6875,7 @@ async def advance_distribute_amount(
             f"Монтажник: {_inst_name}\n"
             f"Счёт: №{num}\n"
             f"Применено: {_fmt_money(val)} ₽ в счёт ЗП-монтаж. "
-            f"Остаток ЗП: {_fmt_money(_rem)} ₽."
+            f"{_gd_tail}"
         )
 
 

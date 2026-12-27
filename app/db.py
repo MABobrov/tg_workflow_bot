@@ -14320,18 +14320,28 @@ class Database:
         """
         if amount <= 0:
             raise ValueError(f"amount must be > 0, got {amount}")
-        # ТЗ 2026-06-04: аванс по счёту только если взят в работу + согласована стоимость.
-        await self.assert_invoice_advance_eligible(installer_id, int(invoice_id))
         # Счёт: назначен этому монтажнику + есть согласованная ЗП-монтаж.
         cur = await self.conn.execute(
             "SELECT assigned_to, montazh_agreed_amount, montazh_paid_prev, montazh_adv_prev, "
-            "       is_credit, invoice_number, zp_installer_status, zp_installer_amount "
+            "       is_credit, invoice_number, zp_installer_status, zp_installer_amount, "
+            "       status, montazh_stage "
             "FROM invoices WHERE id = ?",
             (invoice_id,),
         )
         inv = await cur.fetchone()
         if not inv:
             raise RuntimeError(f"invoice id={invoice_id} not found")
+        # Owner 27.12: аванс можно списать и по ЗАКРЫТОМУ объекту (status='ended'
+        # или montazh_stage='invoice_end'). Для открытых — прежний гард ТЗ 2026-06-04.
+        closed_object = (inv[8] == "ended") or (inv[9] == "invoice_end")
+        if not closed_object:
+            await self.assert_invoice_advance_eligible(installer_id, int(invoice_id))
+        elif int(inv[0] or 0) != int(installer_id):
+            raise RuntimeError(f"invoice {invoice_id} assigned_to={inv[0]} != installer {installer_id}")
+        zp_status_before = inv[6] or ""
+        # ЗП по закрытому счёту уже выплачена — зачёт только пишет offset (баланс
+        # кошелька −= amount), поля ЗП счёта не трогаем.
+        zp_already_paid = closed_object and zp_status_before in ("confirmed", "payment_sent")
         # Кредит — как у всего проекта: is_credit ИЛИ номер «ЗМ…» (ср. :3135).
         _credit = bool(inv[4]) or str(inv[5] or "").upper().startswith("ЗМ")
         k = 1.0 if _credit else 1.10
@@ -14350,6 +14360,10 @@ class Database:
         paid_prev = float(inv[2] or 0)
         adv_prev = float(inv[3] or 0)
         agreed = agreed_total - paid_prev
+        if agreed <= 0 and closed_object:
+            # Закрытые кредитные/старые счета: согласованная сумма не задана,
+            # берём фактическую ЗП по счёту (zp_installer_amount).
+            agreed = float(inv[7] or 0)
         if agreed <= 0:
             raise RuntimeError(f"invoice {invoice_id}: montazh_agreed_amount not set")
         # Свободный (нераспределённый) аванс кошелька.
@@ -14396,7 +14410,7 @@ class Database:
         full_closed = total_applied * k >= agreed - tol
         request_amount_before = float(inv[7] or 0)
         request_amount_after: float | None = None
-        if full_closed:
+        if full_closed and not zp_already_paid:
             # Полное закрытие авансом → ЗП по счёту 'оплачено' (решение user 03.06).
             # BS заполнит ветка 3 (=montazh_agreed), DO из confirmed_at.
             await self.conn.execute(
@@ -14404,7 +14418,11 @@ class Database:
                 "zp_installer_amount = ?, zp_installer_confirmed_at = ? WHERE id = ?",
                 (agreed, now, invoice_id),
             )
-        elif (inv[6] or "") in ("requested", "approved") and request_amount_before > 0:
+        elif (
+            not zp_already_paid
+            and zp_status_before in ("requested", "approved")
+            and request_amount_before > 0
+        ):
             # Заявка уже подана — аванс гасит её часть (owner 13.10). Канал тот же,
             # что у кнопки ГД «✏️ Изменить сумму»: меняется только zp_installer_amount.
             request_amount_after = round(max(0.0, request_amount_before - amount * k), 2)
@@ -14429,6 +14447,8 @@ class Database:
                 "full_closed": full_closed, "k": k,
                 "request_amount_before": request_amount_before,
                 "request_amount_after": request_amount_after,
+                "closed_object": closed_object,
+                "zp_already_paid": zp_already_paid,
             },
         )
         return {
@@ -14438,6 +14458,8 @@ class Database:
             "full_closed": full_closed,
             "k": k,
             "request_amount_after": request_amount_after,
+            "closed_object": closed_object,
+            "zp_already_paid": zp_already_paid,
         }
 
     async def record_installer_advance_offset_from_wallet(
