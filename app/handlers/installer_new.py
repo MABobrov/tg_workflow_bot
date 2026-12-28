@@ -3850,6 +3850,15 @@ async def _advance_raw_cur(db: Database, inv: dict) -> float:
     return max(0.0, float(total) - float(inv.get("montazh_adv_prev") or 0))
 
 
+async def _advance_cg_cur(db: Database, inv: dict) -> float:
+    """CG аванса ТЕКУЩЕЙ группы по счёту (с учётом флага «с учётом 10%»).
+
+    Items с with_10pct=1 и кредитные счета идут 1:1, обычные б/н — ×1.10.
+    Снимок прошлых групп — montazh_adv_prev_cg (fallback: raw-снимок ×k).
+    """
+    return await db.get_installer_advance_cg_cur_for_invoice(int(inv["id"]), inv)
+
+
 async def _zp_remainder_for_invoice(db: Database, inv: dict) -> tuple[float, float, float]:
     """Остаток ЗП монтаж к выплате = Согласовано − зачтённый аванс (×1.10 б/н). Часть 2.
 
@@ -3867,8 +3876,7 @@ async def _zp_remainder_for_invoice(db: Database, inv: dict) -> tuple[float, flo
     только его доплата (130 000). Обычный счёт: montazh_paid_prev=0 → формула прежняя.
     """
     agreed = float(inv.get("montazh_agreed_amount") or 0) or float(_calc_est_montazh(inv))
-    advance_offset = await _advance_raw_cur(db, inv)
-    advance_cg = _advance_cg_amount(advance_offset, inv)
+    advance_cg = await _advance_cg_cur(db, inv)
     paid_prev = float(inv.get("montazh_paid_prev") or 0)
     return max(0.0, agreed - advance_cg - paid_prev), agreed, advance_cg
 
@@ -4640,7 +4648,10 @@ def _gd_montazh_accept_card(inv: dict, advance: float = 0.0) -> str:
     if advance > 0:
         items.append(("Аванс", _f(advance)))
 
-    remaining = max(0.0, base_total - paid_prev - advance)
+    # advance приходит в масштабе CG (items с with_10pct=1 идут 1:1); для б/н
+    # переводим в базу делением на 1.10 — остаток и «К выплате с +10%» совпадут.
+    adv_base = advance / 1.10 if (advance > 0 and not credit) else advance
+    remaining = max(0.0, base_total - paid_prev - adv_base)
     pay = remaining * 1.10 if not credit else remaining
     total_label = "К выплате с +10%" if not credit else "К выплате"
 
@@ -4912,11 +4923,7 @@ async def installer_price_ok(
     try:
         _inv_now = dict(inv)
         _inv_now["montazh_agreed_amount"] = agreed
-        _adv = max(
-            0.0,
-            await db.get_installer_advance_for_invoice(invoice_id)
-            - float(inv.get("montazh_adv_prev") or 0),
-        )
+        _adv = await _advance_cg_cur(db, inv)
         _gd_card = (
             _gd_montazh_accept_card(_inv_now, _adv)
             + f"\n👤 Монтажник: <b>@{u.username or u.full_name}</b>"
@@ -5113,11 +5120,7 @@ async def installer_price_confirm(
         try:
             _inv_now = dict(inv)
             _inv_now["montazh_agreed_amount"] = agreed
-            _adv = max(
-                0.0,
-                await db.get_installer_advance_for_invoice(invoice_id)
-                - float(inv.get("montazh_adv_prev") or 0),
-            )
+            _adv = await _advance_cg_cur(db, inv)
             await cb.bot.send_message(  # type: ignore[union-attr]
                 config.default_gd_id,
                 _gd_montazh_accept_card(_inv_now, _adv)
@@ -6566,6 +6569,7 @@ async def _build_distribute_candidates(
         "       COALESCE(montazh_agreed_amount, 0) "
         "         - COALESCE(montazh_paid_prev, 0) AS agreed, "
         "       COALESCE(montazh_adv_prev, 0) AS adv_prev, "
+        "       COALESCE(montazh_adv_prev_cg, 0) AS adv_prev_cg, "
         "       COALESCE((SELECT SUM(ai.amount) FROM installer_advance_items ai "
         "                 WHERE ai.invoice_id = invoices.id), 0) AS taken_raw, "
         "       status "
@@ -6672,9 +6676,9 @@ async def advance_distribute_start(
                 "in_work", "razmery_ok", "invoice_ok"
             ):
                 continue
-            k = 1.0 if _is_credit(inv) else 1.10
-            taken = max(0.0, float(inv.get("taken_raw") or 0) - float(inv.get("adv_prev") or 0))
-            remaining = (agreed - taken * k) / k
+            k = 1.0 if _is_credit(inv) else await db.get_advance_free_k(user_id)
+            taken_cg = await db.get_installer_advance_cg_cur_for_invoice(int(inv["id"]), inv)
+            remaining = (agreed - taken_cg) / k
             if remaining <= 0.001:
                 continue
             b.button(
@@ -6772,15 +6776,16 @@ async def advance_distribute_pick(
         )
         await state.clear()
         return
-    taken = await _advance_raw_cur(db, inv)
+    taken_cg = await _advance_cg_cur(db, inv)
     # Аванс гасит ЗП БЕЗ надбавки (owner 13.10): у б/н agreed уже с +10%, поэтому
-    # закрыть авансом можно остаток базы = (agreed − аванс×1.10) / 1.10. Кредит — 1:1.
-    # Та же арифметика, что в db.apply_advance_to_invoice_now — лимит здесь и там один.
-    k = 1.0 if _is_credit(inv) else 1.10
+    # закрыть авансом можно остаток базы = (agreed − аванс_cg) / k. Кредит — 1:1.
+    # k берём у свободного пополнения (FIFO): «с учётом 10%» (with_10pct=1) → 1.0,
+    # обычное б/н → 1.10. Та же арифметика, что в db.apply_advance_to_invoice_now.
+    k = 1.0 if _is_credit(inv) else await db.get_advance_free_k(cb.from_user.id)  # type: ignore[union-attr]
     # Допуск как в db.apply_advance_to_invoice_now: у б/н 1 ₽ (база после /1.10 дробная —
     # ввод целыми рублями обязан закрывать ЗП целиком), у кредита 0.001.
     tol = 0.001 if k == 1.0 else 1.0
-    remaining = round((agreed - taken * k) / k, 2)
+    remaining = round((agreed - taken_cg) / k, 2)
     if agreed <= 0 or remaining <= 0.001:
         await cb.message.answer(  # type: ignore[union-attr]
             "⚠️ По этому счёту ЗП-монтаж не согласована или уже закрыта авансом."
@@ -6791,7 +6796,7 @@ async def advance_distribute_pick(
     unallocated = float(data.get("adv_dist_unallocated") or 0)
     # Потолок ввода — тот же, что пропустит db.apply_advance_to_invoice_now:
     # доступный аванс и остаток базы ЗП с допуском (б/н — 1 ₽ на округление).
-    limit = min(unallocated, (agreed - taken * k + tol) / k)
+    limit = min(unallocated, (agreed - taken_cg + tol) / k)
     await state.update_data(
         adv_dist_invoice_id=invoice_id, adv_dist_remaining=remaining, adv_dist_limit=limit,
     )

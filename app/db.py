@@ -705,7 +705,8 @@ class Database:
                 payment_file_id TEXT,
                 rejected_at TEXT,
                 rejected_by INTEGER,
-                reject_reason TEXT
+                reject_reason TEXT,
+                with_10pct INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS installer_advance_items (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -715,7 +716,8 @@ class Database:
                 plan_zp_snapshot REAL,
                 offset_zp_id INTEGER,
                 offset_at TEXT,
-                offset_amount REAL
+                offset_amount REAL,
+                with_10pct INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_advance_items_invoice ON installer_advance_items(invoice_id);
             CREATE INDEX IF NOT EXISTS idx_advance_items_request ON installer_advance_items(request_id);
@@ -1055,6 +1057,10 @@ class Database:
             # backward-compat); 'rp' = кошелёк РП Павла; 'manager_npn' = менеджерский
             # кошелёк Павла. Фильтр «первичного» кошелька = (NULL OR != 'rp'); РП = строго 'rp'.
             ("installer_advance_requests", "wallet_role", "TEXT"),
+            # Флаг «С учетом 10%? Да» при ГД-пополнении: сумма уже с надбавкой,
+            # зачёт идёт 1:1 (k=1.0). 0 — прежняя механика (база, k=1.10 для б/н).
+            ("installer_advance_requests", "with_10pct", "INTEGER NOT NULL DEFAULT 0"),
+            ("installer_advance_items", "with_10pct", "INTEGER NOT NULL DEFAULT 0"),
             # --- Кредит: тип затрат расхода (TZ кредит-журнал 2026-06-02) ---
             # metal/glass/extra_mat/install/loaders/logistics; NULL — старые/авто-записи.
             ("credit_expenses", "cost_type", "TEXT"),
@@ -1080,6 +1086,10 @@ class Database:
             # формулы остатка вычли бы его ВТОРОЙ раз (недоплата новой группе).
             # Аванс текущей группы = get_installer_advance_for_invoice() − montazh_adv_prev.
             ("invoices", "montazh_adv_prev", "REAL NOT NULL DEFAULT 0"),
+            # Тот же снимок аванса прошлых групп, но в масштабе CG (с учётом 10%):
+            # items с with_10pct=1 идут 1:1, остальные б/н ×1.10. Нужен, чтобы
+            # «аванс текущей группы» считался по флагам, а не gross-up'ом снимка.
+            ("invoices", "montazh_adv_prev_cg", "REAL NOT NULL DEFAULT 0"),
             # --- Реквизиты ПП у платежей поставщикам (дрейф схемы, закрыт 2026-08-10) ---
             # На проде колонки существуют с май-backfill'ов, а в CREATE TABLE их не
             # было и миграции тоже — то есть на боевой базе они есть, а на любой
@@ -3442,9 +3452,15 @@ class Database:
         # оно уходит в cost-card и кормит колонку CG «Аванс монтажника» (sheets.py:1378),
         # а там аванс по счёту ЦЕЛИКОМ [[feedback_no_unauthorized_column_logic]].
         # adv_prev = 0 → поведение прежнее.
-        _adv_raw_cur = max(0.0, installer_advance_offset - float(inv.get("montazh_adv_prev") or 0))
-        _adv_cg = _adv_raw_cur * 1.10 \
-            if (_adv_raw_cur > 0 and not _inv_credit_bs) else _adv_raw_cur
+        # CG-сумма аванса: items с with_10pct=1 («С учетом 10%? Да») и кредитные
+        # счета идут 1:1, остальные б/н ×1.10. Вход (raw) оставляем как есть.
+        _adv_cg_total = await self.get_installer_advance_cg_for_invoice(invoice_id)
+        _adv_cg = await self.get_installer_advance_cg_cur_for_invoice(invoice_id, inv)
+        if not _inv_credit_bs and _adv_cg == 0 and installer_advance_offset > 0:
+            # Фолбэк для вызовов, где inv без полей снимка (старое поведение).
+            _adv_raw_cur_fb = max(
+                0.0, installer_advance_offset - float(inv.get("montazh_adv_prev") or 0))
+            _adv_cg = _adv_raw_cur_fb * 1.10 if _adv_raw_cur_fb > 0 else 0.0
         _bot_paid = float(inv.get("zp_installer_amount") or 0) \
             if inv.get("zp_installer_status") in ("payment_sent", "confirmed") else 0.0
         # Нога прошлых групп (paid_prev) — зеркало sheets._invoice_cells: складывается
@@ -3662,6 +3678,9 @@ class Database:
             # _invoice_cells для определения «ЗП оплачена через аванс» →
             # BS = эта сумма, BJ = "" (не показывать как план).
             "installer_advance_offset": installer_advance_offset,
+            # CG «Аванс монтажника»: счёт целиком и текущая группа (по флагам with_10pct).
+            "installer_advance_cg": _adv_cg_total,
+            "installer_advance_cg_cur": _adv_cg,
             # Дата зачёта аванса по счёту (для Invoices CH «Дата аванса», user 2026-06-08).
             "installer_advance_date": await self.get_installer_advance_date_for_invoice(invoice_id),
             # Аналог для МЕНЕДЖЕРА (user 2026-06-14): зачтённый аванс менеджера + дата
@@ -3696,6 +3715,91 @@ class Database:
         )
         row = await cur.fetchone()
         return float(row[0] or 0) if row else 0.0
+
+    async def get_installer_advance_cg_for_invoice(self, invoice_id: int) -> float:
+        """CG «Аванс монтажника» по счёту целиком (в масштабе Согласовано).
+
+        Items с with_10pct=1 («С учетом 10%? Да» при ГД-пополнении) и счета-кредиты
+        идут 1:1 (k=1.0), обычные б/н — ×1.10. Набор items — тот же, что у
+        get_installer_advance_for_invoice (владелец заявки — монтажник).
+        """
+        cur = await self.conn.execute(
+            "SELECT i.amount, COALESCE(i.with_10pct, 0), "
+            "       COALESCE((SELECT CASE WHEN COALESCE(inv.is_credit, 0) = 1 "
+            "            OR UPPER(COALESCE(inv.invoice_number, '')) LIKE 'ЗМ%' "
+            "            THEN 1 ELSE 0 END FROM invoices inv WHERE inv.id = ?), 0) "
+            "FROM installer_advance_items i "
+            "JOIN installer_advance_requests r ON r.id = i.request_id "
+            "JOIN users u ON u.telegram_id = r.installer_id "
+            "WHERE i.invoice_id = ? "
+            "  AND (',' || COALESCE(u.role, '') || ',') LIKE '%,installer,%'",
+            (invoice_id, invoice_id),
+        )
+        total = 0.0
+        for row in await cur.fetchall():
+            amount = float(row[0] or 0)
+            with_10pct = bool(row[1])
+            credit = bool(row[2])
+            total += amount * (1.0 if (credit or with_10pct) else 1.10)
+        return total
+
+    async def get_installer_advance_cg_cur_for_invoice(
+        self, invoice_id: int, inv: dict[str, Any] | None = None,
+    ) -> float:
+        """CG аванса ТЕКУЩЕЙ монтажной группы: CG счёта − снимок прошлых групп.
+
+        montazh_adv_prev_cg — тот же снимок, что montazh_adv_prev, но в масштабе CG
+        (пишется rp_new при объединении/смене группы). Старые счета без него — gross-up
+        raw-снимка (×1.10 б/н), как было до флага with_10pct.
+        """
+        inv = inv or {}
+        is_credit = bool(inv.get("is_credit")) or str(
+            inv.get("invoice_number") or ""
+        ).upper().startswith("ЗМ")
+        prev_cg = float(inv.get("montazh_adv_prev_cg") or 0)
+        if prev_cg <= 0:
+            prev_cg = float(inv.get("montazh_adv_prev") or 0) * (1.0 if is_credit else 1.10)
+        cg_total = await self.get_installer_advance_cg_for_invoice(invoice_id)
+        return max(0.0, cg_total - prev_cg)
+
+    async def get_advance_free_buckets(
+        self, installer_id: int, wallet_role: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Свободные части оплаченных пополнений (FIFO по paid_at), с флагом 10%.
+
+        Свободное пополнение = total_amount − Σ items.amount этого request.
+        Нужно, чтобы зачёт брал k=1.0 у пополнений «с учётом 10%» и 1.10 у обычных.
+        """
+        wclause, wparams = self._wallet_clause(wallet_role, "r")
+        cur = await self.conn.execute(
+            "SELECT r.id, r.total_amount, COALESCE(r.with_10pct, 0), "
+            "       COALESCE((SELECT SUM(i.amount) FROM installer_advance_items i "
+            "                  WHERE i.request_id = r.id), 0) "
+            "FROM installer_advance_requests r "
+            "WHERE r.installer_id = ? AND r.status = 'paid' "
+            "  AND r.request_type IN ('request','transfer_depo_to_adv')" + wclause + " "
+            "ORDER BY COALESCE(r.paid_at, r.requested_at) ASC, r.id ASC",
+            (installer_id, *wparams),
+        )
+        buckets: list[dict[str, Any]] = []
+        for row in await cur.fetchall():
+            free = float(row[1] or 0) - float(row[3] or 0)
+            if free > 0.001:
+                buckets.append({
+                    "request_id": int(row[0]),
+                    "free": free,
+                    "with_10pct": bool(row[2]),
+                })
+        return buckets
+
+    async def get_advance_free_k(
+        self, installer_id: int, wallet_role: str | None = None,
+    ) -> float:
+        """k первого (FIFO) свободного пополнения: 1.0 — «с учётом 10%», иначе 1.10."""
+        buckets = await self.get_advance_free_buckets(installer_id, wallet_role)
+        if not buckets:
+            return 1.10
+        return 1.0 if buckets[0]["with_10pct"] else 1.10
 
     async def get_installer_advance_date_for_invoice(self, invoice_id: int) -> str | None:
         """Дата зачёта аванса монтажника по счёту (для Invoices CH «Дата аванса»).
@@ -11123,7 +11227,7 @@ class Database:
                     if unallocated > 0:
                         pull = min(remaining, unallocated)
                         cur = await self.conn.execute(
-                            "SELECT id FROM installer_advance_requests "
+                            "SELECT id, COALESCE(with_10pct, 0) FROM installer_advance_requests "
                             "WHERE installer_id=? AND status='paid' "
                             "  AND request_type IN ('request','transfer_depo_to_adv') "
                             "ORDER BY paid_at DESC LIMIT 1",
@@ -11132,6 +11236,7 @@ class Database:
                         req_row = await cur.fetchone()
                         if req_row:
                             req_id = int(req_row[0])
+                            req_flag = int(req_row[1] or 0)
                             cur_check = await self.conn.execute(
                                 "SELECT id FROM installer_advance_items "
                                 "WHERE invoice_id=? AND offset_zp_id=? "
@@ -11143,9 +11248,9 @@ class Database:
                                 cur2 = await self.conn.execute(
                                     "INSERT INTO installer_advance_items "
                                     "(request_id, invoice_id, amount, plan_zp_snapshot, "
-                                    " offset_zp_id, offset_amount, offset_at) "
-                                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                    (req_id, invoice_id, pull, zp_amount, zp_id, pull, now),
+                                    " offset_zp_id, offset_amount, offset_at, with_10pct) "
+                                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                                    (req_id, invoice_id, pull, zp_amount, zp_id, pull, now, req_flag),
                                 )
                                 new_item_id = int(cur2.lastrowid)
                                 remaining -= pull
@@ -11374,7 +11479,7 @@ class Database:
             "       r.rejected_at, r.reject_reason, "
             "       COALESCE(r.initiator, 'installer') AS initiator, "
             "       COALESCE(r.request_type, 'request') AS request_type, "
-            "       r.payment_file_id, r.wallet_role "
+            "       r.payment_file_id, r.wallet_role, COALESCE(r.with_10pct, 0) AS with_10pct "
             "FROM installer_advance_requests r "
             "ORDER BY r.requested_at DESC LIMIT ?",
             (limit,),
@@ -11383,6 +11488,7 @@ class Database:
         cur2 = await self.conn.execute(
             "SELECT i.id, i.request_id, i.invoice_id, i.amount, i.offset_amount, "
             "       i.offset_at, i.offset_zp_id, i.plan_zp_snapshot, r.installer_id, "
+            "       COALESCE(i.with_10pct, 0) AS with_10pct, "
             "       inv.invoice_number, inv.object_address "
             "FROM installer_advance_items i "
             "JOIN installer_advance_requests r ON r.id = i.request_id "
@@ -13878,6 +13984,7 @@ class Database:
         payment_file_id: str | None = None,
         comment: str | None = None,
         wallet_role: str | None = None,
+        with_10pct: bool = False,
     ) -> int:
         """ГД пополняет advance-баланс сотрудника (без привязки к счёту).
 
@@ -13898,13 +14005,15 @@ class Database:
         if wallet_role is None:
             wallet_role = await self.resolve_manager_wallet_role(employee_id)
         now = to_iso(utcnow())
+        with_10pct_int = 1 if with_10pct else 0
         cur = await self.conn.execute(
             "INSERT INTO installer_advance_requests "
             "(installer_id, total_amount, status, comment, requested_at, "
             " approved_at, approved_by, paid_at, paid_by, payment_file_id, "
-            " initiator, request_type, wallet_role) "
-            "VALUES (?, ?, 'paid', ?, ?, ?, ?, ?, ?, ?, 'gd', 'request', ?)",
-            (employee_id, amount, comment, now, now, gd_id, now, gd_id, (payment_file_id or None), wallet_role),
+            " initiator, request_type, wallet_role, with_10pct) "
+            "VALUES (?, ?, 'paid', ?, ?, ?, ?, ?, ?, ?, 'gd', 'request', ?, ?)",
+            (employee_id, amount, comment, now, now, gd_id, now, gd_id, (payment_file_id or None),
+             wallet_role, with_10pct_int),
         )
         req_id = int(cur.lastrowid)
         await self.conn.commit()
@@ -13918,6 +14027,7 @@ class Database:
                 "employee_id": employee_id,
                 "comment": comment,
                 "payment_file_id": payment_file_id,
+                "with_10pct": bool(with_10pct),
             },
         )
         return req_id
@@ -14185,7 +14295,7 @@ class Database:
                 )
         wclause, wparams = self._wallet_clause(wallet_role, "r")
         cur = await self.conn.execute(
-            "SELECT r.id FROM installer_advance_requests r "
+            "SELECT r.id, COALESCE(r.with_10pct, 0) FROM installer_advance_requests r "
             "WHERE r.installer_id = ? AND r.status = 'paid' "
             "  AND r.request_type IN ('request', 'transfer_depo_to_adv')" + wclause + " "
             "ORDER BY r.paid_at DESC LIMIT 1",
@@ -14195,10 +14305,12 @@ class Database:
         if not row:
             raise RuntimeError("no paid advance request found")
         req_id = int(row[0])
+        req_flag = int(row[1] or 0)
         cur = await self.conn.execute(
             "INSERT INTO installer_advance_items "
-            "(request_id, invoice_id, amount, plan_zp_snapshot) VALUES (?, ?, ?, ?)",
-            (req_id, invoice_id, amount, plan_zp_snapshot),
+            "(request_id, invoice_id, amount, plan_zp_snapshot, with_10pct) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (req_id, invoice_id, amount, plan_zp_snapshot, req_flag),
         )
         item_id = int(cur.lastrowid)
         await self.conn.commit()
@@ -14324,7 +14436,7 @@ class Database:
         cur = await self.conn.execute(
             "SELECT assigned_to, montazh_agreed_amount, montazh_paid_prev, montazh_adv_prev, "
             "       is_credit, invoice_number, zp_installer_status, zp_installer_amount, "
-            "       status, montazh_stage "
+            "       status, montazh_stage, COALESCE(montazh_adv_prev_cg, 0) "
             "FROM invoices WHERE id = ?",
             (invoice_id,),
         )
@@ -14344,7 +14456,6 @@ class Database:
         zp_already_paid = closed_object and zp_status_before in ("confirmed", "payment_sent")
         # Кредит — как у всего проекта: is_credit ИЛИ номер «ЗМ…» (ср. :3135).
         _credit = bool(inv[4]) or str(inv[5] or "").upper().startswith("ЗМ")
-        k = 1.0 if _credit else 1.10
         # Допуск: у кредита прежний (0.001 — арифметика ровно как была), у б/н 1 ₽.
         tol = 0.001 if _credit else 1.0
         if int(inv[0] or 0) != int(installer_id):
@@ -14370,44 +14481,60 @@ class Database:
         unallocated = await self.get_advance_outstanding_unallocated(installer_id, wallet_role)
         if amount > unallocated + 0.001:
             raise ValueError(f"amount={amount} > free advance={unallocated}")
-        # Остаток ЗП по счёту = agreed − уже применённое×k (та же сумма, что в BS/BJ).
-        # Аванс сам по себе без надбавки: закрыть им можно не больше остатка БАЗЫ
-        # (remaining_before / k). Допуск 1 ₽ — база б/н дробная (155 000 / 1.1 = 140 909.09),
-        # и ввод «140 909» обязан закрыть ЗП целиком, а не оставить висеть 10 копеек.
+        # Остаток ЗП по счёту = agreed − уже применённое в масштабе CG (та же сумма,
+        # что в BS/BJ). Авансы «с учётом 10%» (item.with_10pct=1) идут 1:1, обычные
+        # б/н — ×1.10 (owner 13.10), кредит — 1:1.
         taken = max(0.0, await self.get_installer_advance_for_invoice(invoice_id) - adv_prev)
-        remaining_before = agreed - taken * k
-        if amount * k > remaining_before + tol:
-            raise ValueError(
-                f"amount={amount} > remaining ZP base={remaining_before / k:.2f} "
-                f"(agreed={agreed}, taken={taken}, k={k})",
-            )
-        # Родитель — последнее оплаченное пополнение типа 'request' (чтобы get_advance_balance
-        # корректно вычел offset_amount: он считает только request-parent, не transfer_depo_to_adv).
-        wclause, wparams = self._wallet_clause(wallet_role, "r")
-        cur = await self.conn.execute(
-            "SELECT r.id FROM installer_advance_requests r "
-            "WHERE r.installer_id = ? AND r.status = 'paid' "
-            "  AND r.request_type = 'request'" + wclause + " "
-            "ORDER BY r.paid_at DESC LIMIT 1",
-            (installer_id, *wparams),
-        )
-        row = await cur.fetchone()
-        if not row:
+        taken_cg = await self.get_installer_advance_cg_cur_for_invoice(
+            invoice_id, {
+                "is_credit": inv[4], "invoice_number": inv[5],
+                "montazh_adv_prev": adv_prev, "montazh_adv_prev_cg": inv[10],
+            })
+        remaining_before = agreed - taken_cg
+        # Свободные пополнения — FIFO по paid_at: каждое несёт свой флаг 10% и свой k.
+        buckets = await self.get_advance_free_buckets(installer_id, wallet_role)
+        chunks: list[dict[str, Any]] = []
+        left = float(amount)
+        for b in buckets:
+            if left <= 0.001:
+                break
+            take = min(float(b["free"]), left)
+            if take <= 0.001:
+                continue
+            chunks.append({
+                "request_id": int(b["request_id"]),
+                "amount": take,
+                "with_10pct": bool(b["with_10pct"]),
+                "k": 1.0 if (_credit or b["with_10pct"]) else 1.10,
+            })
+            left -= take
+        if left > 0.001:
             raise RuntimeError("no paid advance topup (request) found")
-        req_id = int(row[0])
+        new_cg = sum(c["amount"] * c["k"] for c in chunks)
+        if new_cg > remaining_before + tol:
+            _k_eff = new_cg / amount if amount else 1.0
+            raise ValueError(
+                f"amount={amount} > remaining ZP base={remaining_before / _k_eff:.2f} "
+                f"(agreed={agreed}, taken_cg={taken_cg:.2f}, k={_k_eff:.2f})",
+            )
         now = to_iso(utcnow())
-        # ЗАКРЫТЫЙ item сразу: offset проставлен → баланс −= amount немедленно.
-        cur = await self.conn.execute(
-            "INSERT INTO installer_advance_items "
-            "(request_id, invoice_id, amount, plan_zp_snapshot, "
-            " offset_zp_id, offset_at, offset_amount) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (req_id, invoice_id, amount, agreed, invoice_id, now, amount),
-        )
-        item_id = int(cur.lastrowid)
+        # ЗАКРЫТЫЕ items сразу: offset проставлен → баланс −= amount немедленно.
+        item_id = 0
+        for ch in chunks:
+            cur = await self.conn.execute(
+                "INSERT INTO installer_advance_items "
+                "(request_id, invoice_id, amount, plan_zp_snapshot, "
+                " offset_zp_id, offset_at, offset_amount, with_10pct) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (ch["request_id"], invoice_id, ch["amount"], agreed, invoice_id, now,
+                 ch["amount"], 1 if ch["with_10pct"] else 0),
+            )
+            item_id = int(cur.lastrowid)
+        req_id = chunks[-1]["request_id"]
+        k = new_cg / amount if amount else 1.0
         total_applied = taken + amount
-        remaining_after = max(0.0, agreed - total_applied * k)
-        full_closed = total_applied * k >= agreed - tol
+        remaining_after = max(0.0, agreed - (taken_cg + new_cg))
+        full_closed = (taken_cg + new_cg) >= agreed - tol
         request_amount_before = float(inv[7] or 0)
         request_amount_after: float | None = None
         if full_closed and not zp_already_paid:
@@ -14425,7 +14552,7 @@ class Database:
         ):
             # Заявка уже подана — аванс гасит её часть (owner 13.10). Канал тот же,
             # что у кнопки ГД «✏️ Изменить сумму»: меняется только zp_installer_amount.
-            request_amount_after = round(max(0.0, request_amount_before - amount * k), 2)
+            request_amount_after = round(max(0.0, request_amount_before - new_cg), 2)
             # №49 (owner 15.11): zp_installer_remainder=1 — как в кошельковом пути
             # (utils.py:resolve_installer_zp_by_wallet_payment), иначе «Выплачено»
             # на листе считает аванс и выплату бота по максимуму, а не суммой, и
@@ -14444,7 +14571,13 @@ class Database:
             payload={
                 "request_id": req_id, "invoice_id": invoice_id, "amount": amount,
                 "agreed": agreed, "total_applied": total_applied,
-                "full_closed": full_closed, "k": k,
+                "full_closed": full_closed, "k": round(k, 4),
+                "applied_cg": round(new_cg, 2),
+                "chunks": [
+                    {"request_id": c["request_id"], "amount": c["amount"],
+                     "with_10pct": c["with_10pct"], "k": c["k"]}
+                    for c in chunks
+                ],
                 "request_amount_before": request_amount_before,
                 "request_amount_after": request_amount_after,
                 "closed_object": closed_object,

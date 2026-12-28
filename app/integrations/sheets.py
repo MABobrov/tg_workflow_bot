@@ -1402,11 +1402,14 @@ class GoogleSheetsService:
         # CG «Аванс монтажника»: зачтённый аванс по счёту. Для б/н — с надбавкой
         # +10% (ЗП монтаж б/н = база+10%), для кредита — как есть (user 2026-06-08).
         _inv_is_credit = bool(invoice.get("is_credit")) or str(_inv_num).upper().startswith("ЗМ")
-        _advance_cg = (
-            _advance_offset_for_bs * 1.10
-            if (_advance_offset_for_bs > 0 and not _inv_is_credit)
-            else _advance_offset_for_bs
-        )
+        # CG «Аванс монтажника»: зачтённый аванс по счёту. items с with_10pct=1
+        # («С учетом 10%? Да» при ГД-пополнении) и кредит идут 1:1, обычные б/н ×1.10.
+        _advance_cg = float(_c.get("installer_advance_cg") or 0)
+        if _advance_offset_for_bs > 0 and _advance_cg == 0:
+            _advance_cg = (
+                _advance_offset_for_bs * 1.10
+                if not _inv_is_credit else _advance_offset_for_bs
+            )
         # Аванс ТЕКУЩЕЙ группы — ТОЛЬКО он идёт в «Выплачено». Канон бота:
         # installer_new.py::_advance_raw_cur + _advance_cg_amount (та же пара в
         # utils.py::resolve_installer_zp и td.py). Без вычета аванс прошлой группы
@@ -1417,11 +1420,12 @@ class GoogleSheetsService:
         # adv_prev = 0 (обычный счёт, счёт без перебросок) → величины совпадают,
         # поведение прежнее.
         _advance_raw_cur = max(0.0, _advance_offset_for_bs - _adv_prev)
-        _advance_cg_cur = (
-            _advance_raw_cur * 1.10
-            if (_advance_raw_cur > 0 and not _inv_is_credit)
-            else _advance_raw_cur
-        )
+        _advance_cg_cur = float(_c.get("installer_advance_cg_cur") or 0)
+        if _advance_raw_cur > 0 and _advance_cg_cur == 0:
+            _advance_cg_cur = (
+                _advance_raw_cur * 1.10
+                if not _inv_is_credit else _advance_raw_cur
+            )
 
         _bot_paid = (
             _zp_installer_amount

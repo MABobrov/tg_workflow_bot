@@ -100,6 +100,7 @@ from ..rp_start_card import _matrix, _street
 from ._mirror import collect_attachment
 from .installer_new import (
     _advance_cg_amount,
+    _advance_cg_cur,
     _advance_raw_cur,
     _gd_zp_request_card,
 )
@@ -1588,18 +1589,23 @@ async def _finalize_naem(
         await db.get_installer_advance_for_invoice(invoice_id) if _merged
         else float(inv.get("montazh_adv_prev") or 0)
     )
+    _adv_prev_cg_col = (
+        await db.get_installer_advance_cg_for_invoice(invoice_id) if _merged
+        else float(inv.get("montazh_adv_prev_cg") or 0)
+    )
     from datetime import datetime
     _now = datetime.now().isoformat()
     # №83: оптимистичный гард в самом UPDATE (двойная проверка стадии —
     # предчек выше не атомарен, гонка между get_invoice и UPDATE).
     cur = await db.conn.execute(
         "UPDATE invoices SET montazh_agreed_amount = ?, montazh_base_amount = ?, "
-        "montazh_paid_prev = ?, montazh_adv_prev = ?, edo_task_id = 2, assigned_to = NULL, "
+        "montazh_paid_prev = ?, montazh_adv_prev = ?, montazh_adv_prev_cg = ?, "
+        "edo_task_id = 2, assigned_to = NULL, "
         "montazh_stage = 'assigned', montazh_assigned_at = ?, updated_at = ? "
         "WHERE id = ? AND (montazh_stage IS NULL OR montazh_stage NOT IN "
         "('in_work','razmery_ok','invoice_ok','invoice_end')) AND COALESCE(installer_ok, 0) = 0",
         (agreed_total, base if base is not None else agreed, dr, _adv_prev_col,
-         _now, _now, invoice_id),
+         _adv_prev_cg_col, _now, _now, invoice_id),
     )
     await db.conn.commit()
     if cur.rowcount == 0:
@@ -1954,16 +1960,17 @@ async def rp_montazh_tranche_amount(
     paid, _adv = await _montazh_money_state(db, inv)
     agreed_total = int(round(paid + amount))
     _adv_prev_col = await db.get_installer_advance_for_invoice(int(invoice_id))
+    _adv_prev_cg_col = await db.get_installer_advance_cg_for_invoice(int(invoice_id))
     _now = to_iso(utcnow())
     # Merge-механика: выплаченное → paid_prev, Согласовано = выплаченное + доплата.
     # ЗП-ячейка освобождается под доплату (amount=0 обязателен — stale-сумма
     # не должна остаться в расчёте «Выплачено» как нога текущей группы).
     await db.conn.execute(
         "UPDATE invoices SET montazh_agreed_amount = ?, montazh_paid_prev = ?, "
-        "montazh_adv_prev = ?, zp_installer_status = 'not_requested', "
+        "montazh_adv_prev = ?, montazh_adv_prev_cg = ?, zp_installer_status = 'not_requested', "
         "zp_installer_amount = 0, zp_installer_remainder = 0, "
         "zp_installer_requested_by = NULL, updated_at = ? WHERE id = ?",
-        (agreed_total, paid, _adv_prev_col, _now, invoice_id),
+        (agreed_total, paid, _adv_prev_col, _adv_prev_cg_col, _now, invoice_id),
     )
     await db.conn.commit()
     await db.close_tasks_by_invoice(int(invoice_id), TaskType.ZP_INSTALLER)
@@ -2187,7 +2194,7 @@ async def _montazh_money_state(db: Database, inv: dict[str, Any]) -> tuple[float
     AN накапливает ВСЕ ноги (решение owner), поэтому с ними не суммируется, а конкурирует
     по максимуму. paid_prev = 0 (обычный счёт) → формула ровно прежняя, лист 1-в-1.
     """
-    adv_cg = _advance_cg_amount(await _advance_raw_cur(db, inv), inv)
+    adv_cg = await _advance_cg_cur(db, inv)
     an = float(inv.get("montazh_fact_op") or 0)
     bot_paid = (
         float(inv.get("zp_installer_amount") or 0)
@@ -2618,14 +2625,15 @@ async def _finalize_regroup(
     # снимка get_installer_advance_for_invoice считал бы его авансом НОВОЙ группы
     # (_advance_raw_cur вычитает adv_prev) — чужой earmark попадал в её остаток.
     _adv_prev_col = await db.get_installer_advance_for_invoice(invoice_id)
+    _adv_prev_cg_col = await db.get_installer_advance_cg_for_invoice(invoice_id)
     await db.conn.execute(
         "UPDATE invoices SET montazh_agreed_amount = ?, montazh_base_amount = ?, "
         "montazh_paid_prev = ?, "
-        "montazh_adv_prev = ?, assigned_to = ?, edo_task_id = ?, "
+        "montazh_adv_prev = ?, montazh_adv_prev_cg = ?, assigned_to = ?, edo_task_id = ?, "
         "montazh_stage = 'assigned', installer_ok = 0, installer_ok_by = NULL, "
         "installer_ok_at = NULL, montazh_assigned_at = ?, updated_at = ? WHERE id = ?",
         (agreed_total, base if base is not None else agreed, _paid_prev_col,
-         _adv_prev_col, installer_uid,
+         _adv_prev_col, _adv_prev_cg_col, installer_uid,
          None if group == "igor" else 2, _now, _now, invoice_id),
     )
     await db.conn.commit()

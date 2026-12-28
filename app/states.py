@@ -919,6 +919,7 @@ class GdDepositSG(StatesGroup):
     # --- ADVANCE branch ---
     adv_select_invoice = State()  # NEW: выбор счёта Игоря (assigned_to=installer)
     adv_enter_amount = State()    # NEW: сумма аванса ₽
+    adv_ask_10pct = State()       # «С учетом 10%?» Да/Нет (флаг with_10pct пополнения)
     adv_attach_receipt = State()  # NEW: чек (обязательно)
     adv_enter_comment = State()   # NEW: комментарий
     adv_confirm = State()         # NEW: ✅

@@ -5330,7 +5330,14 @@ async def resolve_installer_zp_by_wallet_payment(
     # (owner 22.08, rpzpnaem) — грос-ап ×1.10 здесь закрыл бы ЗП 25 000 тратой
     # 22 728 и занизил бы остаток в предупреждении (owner 14.10: «чинить»). 1:1, как кредит.
     _no_bonus = _is_credit_inv or inv.get("edo_task_id") == 2
-    adv_cg = adv_raw if (_no_bonus or adv_raw <= 0) else adv_raw * 1.10
+    if _no_bonus or adv_raw <= 0:
+        adv_cg = adv_raw
+    else:
+        # CG с учётом флага «с учётом 10%»: items with_10pct=1 идут 1:1.
+        try:
+            adv_cg = await db.get_installer_advance_cg_cur_for_invoice(invoice_id, inv)
+        except Exception:
+            adv_cg = adv_raw * 1.10
     due = agreed - paid_prev - adv_cg
     # Масштаб листа: наличная/кредитная трата по б/н счёту закрывает ЗП с надбавкой +10%.
     spend_cg = (
@@ -5651,6 +5658,8 @@ async def build_advance_history_card(
             label = "Перевод депо→аванс"
         else:
             label = "Пополнение" + (" (ГД)" if r.get("initiator") == "gd" else "")
+            if r.get("with_10pct"):
+                label += " · с учётом 10%"
         cmt = (r.get("comment") or "").strip()
         if cmt:
             label += f" · {cmt[:18]}"
@@ -5658,7 +5667,8 @@ async def build_advance_history_card(
     for it in offs:
         ts = str(it.get("offset_at") or "")
         num = it.get("invoice_number") or f"#{it.get('invoice_id')}"
-        events.append((ts, "−", float(it.get("offset_amount") or 0), f"Зачёт {num}"))
+        _off_lbl = f"Зачёт {num}" + (" · с учётом 10%" if it.get("with_10pct") else "")
+        events.append((ts, "−", float(it.get("offset_amount") or 0), _off_lbl))
 
     events.sort(key=lambda e: (e[0] or ""), reverse=True)  # новые сверху
 
@@ -5685,7 +5695,8 @@ async def build_advance_history_card(
     ptotal = 0.0
     for p in pending:
         agreed = float(p.get("agreed") or 0)
-        applied = await db.get_installer_advance_for_invoice(int(p["id"]))
+        _p_inv = await db.get_invoice(int(p["id"])) or {}
+        applied = await db.get_installer_advance_cg_cur_for_invoice(int(p["id"]), _p_inv)
         rem = max(0.0, agreed - applied)
         if rem <= 0:
             continue
@@ -5727,7 +5738,7 @@ async def build_installer_advance_card(
           Остаток = BJ  «ЗП Монтажник» (Согласовано − Выплачено)
           Дата    = CH  «Дата аванса» (дата зачёта)
       • разделитель ПЕРЕД итогами — 50% длины (user 10.06);
-      • «Авансовый баланс» = Аванс Вход − Σ базы аванса (без +10%) → 0;
+      • «Авансовый баланс» = фактический остаток кошелька (db.get_advance_balance);
       • «Остаток в ЗП» = Σ BJ.
 
     Формулы CG/BJ зеркалят integrations/sheets.py `_invoice_cells` (ячейки 84/85/61)
@@ -5737,6 +5748,8 @@ async def build_installer_advance_card(
     / get_installer_pending_zp / get_invoice / get_installer_advance_date_for_invoice
     (аванс по счёту — из items бандла list_all_advance_events, только оплаченные заявки).
     """
+    # «Авансовый баланс» — фактический остаток кошелька (get_advance_balance), не
+    # разница последнего входа с авансами по показанным строкам.
     from .rp_start_card import _street
 
     def _rub(n: Any) -> str:
@@ -5776,7 +5789,6 @@ async def build_installer_advance_card(
     rows = await db.get_installer_pending_zp(installer_id)
     table: list[tuple[str, str, float, float, str, float]] = []  # street, marker, zp, adv_cg, date, bj
     sum_adv = 0.0
-    sum_base = 0.0   # Σ базы аванса (без +10%) — для «Авансовый баланс итого» (user 09.06)
     sum_bj = 0.0
     for r in rows:
         inv_id = int(r["id"])
@@ -5792,8 +5804,8 @@ async def build_installer_advance_card(
             await db.get_installer_advance_for_invoice(inv_id)
             - float(inv.get("montazh_adv_prev") or 0),
         )
-        # CG «Аванс монтажника»: б/н ×1.10, кредит как есть (sheets.py cells[84]).
-        adv_cg = adv_offset * 1.10 if (adv_offset > 0 and not is_credit) else adv_offset
+        # CG «Аванс монтажника»: с учётом флага «с учётом 10%» (1:1), обычные б/н ×1.10.
+        adv_cg = await db.get_installer_advance_cg_cur_for_invoice(inv_id, inv)
         agreed = float(r.get("agreed") or inv.get("montazh_agreed_amount") or 0)
         # BJ «ЗП Монтажник» = Согласовано − Выплачено (sheets.py cells[61]).
         # Выплачено = max(AN, аванс, бот); ADDITIVE (аванс+бот) если заявка = ОСТАТОК
@@ -5826,10 +5838,9 @@ async def build_installer_advance_card(
         marker = "кр." if is_credit else "б/н"  # кредит-признак счёта (user 09.06 веч.)
         table.append((street, marker, zp, adv_cg, adv_date, bj))
         sum_adv += adv_cg
-        sum_base += adv_offset
         sum_bj += bj
 
-    bal_itogo = vhod_amount - sum_base     # user 09.06: Вход − Σ базы аванса (без +10%) → 0
+    bal_itogo = await db.get_advance_balance(installer_id, wallet_role)
     ost_zp_itogo = sum_bj
 
     # --- Рендер эталонного образца (format_card_section, ширина 32) ---
@@ -5915,7 +5926,8 @@ async def build_installer_zp_invoiceok_card(
         # pprev/aprev — ноги объединения платежей (owner 01.08, выравнивание с каноном).
         "       COALESCE(cost_montazh, 0) AS dr, "
         "       COALESCE(montazh_paid_prev, 0) AS pprev, "
-        "       COALESCE(montazh_adv_prev, 0) AS aprev "
+        "       COALESCE(montazh_adv_prev, 0) AS aprev, "
+        "       COALESCE(montazh_adv_prev_cg, 0) AS aprev_cg "
         "FROM invoices "
         "WHERE assigned_to = ? AND montazh_stage = 'invoice_ok' "
         "  AND parent_invoice_id IS NULL "
@@ -5936,7 +5948,10 @@ async def build_installer_zp_invoiceok_card(
         # installer_new.py::_advance_raw_cur. adv_prev = 0 → величина ровно прежняя.
         adv_offset = max(0.0, await db.get_installer_advance_for_invoice(inv_id)
                          - float(r["aprev"] or 0))
-        adv_cg = adv_offset * 1.10 if (adv_offset > 0 and not is_credit) else adv_offset
+        adv_cg = await db.get_installer_advance_cg_cur_for_invoice(
+            inv_id, {"is_credit": is_credit, "invoice_number": r.get("invoice_number"),
+                     "montazh_adv_prev": float(r["aprev"] or 0),
+                     "montazh_adv_prev_cg": float(r.get("aprev_cg") or 0)})
         agreed = float(r["agreed"] or 0)
         an = float(r["an"] or 0)
         bot_paid = (

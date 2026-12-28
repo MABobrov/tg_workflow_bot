@@ -434,7 +434,7 @@ async def gd_supplier_pay_dashboard(message: Message, state: FSMContext, db: Dat
     await message.answer("\n".join(lines), reply_markup=b.as_markup())
 
 
-def _montazh_zp_amounts(inv: dict, adv_offset: float) -> tuple[float, float, float]:
+def _montazh_zp_amounts(inv: dict, adv_cg: float) -> tuple[float, float, float]:
     """Арифметика «Монтаж ЗП»: (аванс CG, Согласовано, BJ-остаток «к выплате»).
 
     🔑 Вынесено 27.08, когда под списком появилась ОБЩАЯ карточка. Формула
@@ -443,7 +443,8 @@ def _montazh_zp_amounts(inv: dict, adv_offset: float) -> tuple[float, float, flo
     формулы BJ неминуемо разъехались бы — и ГД увидел бы, что низ не сходится
     с тем, что он же читает поштучно.
 
-    Аванс монтажника — CG-конвенция: б/н ×1.10, кредит как есть.
+    Аванс монтажника приходит СЮДА уже в масштабе CG (items с with_10pct=1 → 1:1,
+    обычные б/н → ×1.10): Gross-up делает вызывающий (get_installer_advance_cg_cur_for_invoice).
     BJ = Согласовано − Выплачено; для pending-запросов Выплачено = max(AN, аванс),
     бот ещё не платил — совпадает с листом Invoices.BJ ([[feedback_bs_immutable]]).
 
@@ -452,9 +453,7 @@ def _montazh_zp_amounts(inv: dict, adv_offset: float) -> tuple[float, float, flo
     не суммируется, а конкурирует по максимуму — иначе старая нога вычлась бы
     дважды. При `paid_prev = 0` формула ровно прежняя.
     """
-    from .installer_new import _is_credit
-
-    adv_cg = adv_offset * 1.10 if (adv_offset > 0 and not _is_credit(inv)) else adv_offset
+    adv_cg = float(adv_cg or 0)
     agreed = float(inv.get("montazh_agreed_amount") or 0)
     an = float(inv.get("montazh_fact_op") or 0)
     paid_prev = float(inv.get("montazh_paid_prev") or 0)
@@ -464,6 +463,7 @@ def _montazh_zp_amounts(inv: dict, adv_offset: float) -> tuple[float, float, flo
 
 def _montazh_zp_list_card(
     inv: dict, adv_offset: float = 0.0, adv_date: str | None = None,
+    adv_cg: float | None = None,
 ) -> str:
     """Карточка задачи «Монтаж ЗП» для списка ГД (эталон-v2 движок).
 
@@ -535,7 +535,8 @@ def _montazh_zp_list_card(
     # под карточкой живёт «✏️ Изменить сумму» — ГД переплатил бы в один тап.
     from .installer_new import _is_credit
 
-    _adv_cg, _agreed, _bj = _montazh_zp_amounts(inv, adv_offset)
+    _adv_cg, _agreed, _bj = _montazh_zp_amounts(
+        inv, adv_cg if adv_cg is not None else adv_offset)
     # Аванс показываем КАК ЕСТЬ (owner 13.10); ×1.10 живёт только внутри «к выплате».
     adv_str = f"{_f(adv_offset)} ({_fmt_dt(adv_date)})" if adv_offset > 0 else "—"
     bj_str = _f(_bj) if _agreed > 0 else "—"
@@ -570,7 +571,7 @@ def _montazh_zp_list_card(
     )
 
 
-def _montazh_zp_total_card(rows: list[tuple[dict, float]]) -> str:
+def _montazh_zp_total_card(rows: list[tuple[dict, float, float]]) -> str:
     """ОБЩАЯ карточка по всем запросам «Монтаж ЗП» — идёт САМОЙ НИЖНЕЙ (owner 27.08).
 
     Owner дословно: «чтобы при нажатии была общая карточка, а не только отдельная
@@ -590,8 +591,8 @@ def _montazh_zp_total_card(rows: list[tuple[dict, float]]) -> str:
 
     sum_agreed = sum_adv = sum_bj = 0.0
     n_approved = 0
-    for inv, adv_offset in rows:
-        _adv_cg, agreed, bj = _montazh_zp_amounts(inv, adv_offset)
+    for inv, adv_offset, adv_cg in rows:
+        _adv_cg, agreed, bj = _montazh_zp_amounts(inv, adv_cg)
         sum_agreed += agreed
         sum_adv += adv_offset  # как есть, без ×1.10 — колонка карточек выше (owner 13.10)
         sum_bj += bj
@@ -655,7 +656,7 @@ async def gd_pay_montazh_zp(cb: CallbackQuery, db: Database) -> None:
     # Аванс + дата зачёта — для строки «Аванс» и расчёта «к выплате» (BJ-остаток).
     # Копим (счёт, аванс) для ОБЩЕЙ карточки внизу — считаем ровно из того же,
     # что ушло в карточки списка, второй выборки в БД не делаем.
-    _total_rows: list[tuple[dict, float]] = []
+    _total_rows: list[tuple[dict, float, float]] = []
     for inv in zp_installer:
         # Аванс ТЕКУЩЕЙ группы: аванс прошлой уже внутри montazh_paid_prev (объединение
         # платежей, owner 15.07) — иначе он вычелся бы дважды.
@@ -664,6 +665,7 @@ async def gd_pay_montazh_zp(cb: CallbackQuery, db: Database) -> None:
             await db.get_installer_advance_for_invoice(int(inv["id"]))
             - float(inv.get("montazh_adv_prev") or 0),
         )
+        _adv_cg = await db.get_installer_advance_cg_cur_for_invoice(int(inv["id"]), inv)
         _adv_dt = await db.get_installer_advance_date_for_invoice(int(inv["id"]))
         invoice_id = int(inv["id"])
         ab = InlineKeyboardBuilder()
@@ -679,9 +681,9 @@ async def gd_pay_montazh_zp(cb: CallbackQuery, db: Database) -> None:
             ab.button(text="❌ Отклонить", callback_data=f"gdzp_inst:no:{invoice_id}")
             ab.button(text="✏️ Изменить сумму", callback_data=f"gdzp_inst:edit:{invoice_id}")
             ab.adjust(2, 1)
-        _total_rows.append((inv, _adv))
+        _total_rows.append((inv, _adv, _adv_cg))
         await cb.message.answer(  # type: ignore[union-attr]
-            _montazh_zp_list_card(inv, _adv, _adv_dt),
+            _montazh_zp_list_card(inv, _adv, _adv_dt, _adv_cg),
             reply_markup=ab.as_markup(),
         )
 

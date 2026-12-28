@@ -4169,13 +4169,45 @@ async def gd_advance_amount_input(
         )
         return
     await state.update_data(adv_amount=amount)
+    await state.set_state(GdDepositSG.adv_ask_10pct)
+    await _gd_adv_ask_10pct(message, amount, back_target="adv_enter_amount")
+
+
+async def _gd_adv_ask_10pct(target, amount: float, back_target: str = "adv_enter_amount") -> None:
+    """Экран «С учетом 10%? Да/Нет» после ввода суммы ГД-пополнения аванса."""
+    b = InlineKeyboardBuilder()
+    b.button(text="✅ Да, с учётом 10%", callback_data="gd_adv:10:yes")
+    b.button(text="❌ Нет, без 10%", callback_data="gd_adv:10:no")
+    b.button(text="⬅️ Назад", callback_data=f"gd_deposit:back:{back_target}")
+    b.adjust(1)
+    await target.answer(
+        f"Сумма: <b>{amount:,.0f} ₽</b>\n\n"
+        "С учетом 10%?\n"
+        "<i>Да — сумма уже с надбавкой 10%: 1 ₽ кошелька гасит 1 ₽ ЗП (1:1).</i>\n"
+        "<i>Нет — введена база: для б/н 1 ₽ кошелька гасит 1,10 ₽ ЗП.</i>",
+        reply_markup=b.as_markup(),
+    )
+
+
+@router.callback_query(GdDepositSG.adv_ask_10pct, F.data.startswith("gd_adv:10:"))
+async def gd_advance_10pct_pick(cb: CallbackQuery, state: FSMContext, db: Database) -> None:
+    """Выбор «С учетом 10%?»: Да → with_10pct=1 (k=1.0), Нет → 0 (прежняя механика)."""
+    if not await require_role_callback(cb, db, roles=[Role.GD, Role.TD]):
+        await state.clear()
+        return
+    await cb.answer()
+    data = await state.get_data()
+    amount = float(data.get("adv_amount") or 0)
+    with_10pct = cb.data.endswith(":yes")  # type: ignore[union-attr]
+    await state.update_data(adv_with_10pct=with_10pct)
     await state.set_state(GdDepositSG.adv_attach_receipt)
     b = InlineKeyboardBuilder()
     b.button(text="⏭ Без чека", callback_data="gd_adv:skip_receipt")
-    b.button(text="⬅️ Назад", callback_data="gd_deposit:back:adv_enter_amount")
+    b.button(text="⬅️ Назад", callback_data="gd_deposit:back:adv_ask_10pct")
     b.adjust(1)
-    await message.answer(
-        f"Сумма: <b>{amount:,.0f} ₽</b>\n\n"
+    _pct = "с учётом 10%" if with_10pct else "без 10%"
+    await cb.message.answer(  # type: ignore[union-attr]
+        f"Сумма: <b>{amount:,.0f} ₽</b> ({_pct})\n\n"
         "📎 Пришлите чек/п/п <b>(фото или документ)</b> — или «⏭ Без чека».\n"
         "<i>Для ГД чек не обязателен.</i>",
         reply_markup=b.as_markup(),
@@ -4248,6 +4280,7 @@ async def gd_advance_comment_input(
     await state.update_data(adv_comment=comment)
     await state.set_state(GdDepositSG.adv_confirm)
     name = data.get("deposit_employee_name") or str(employee_id)
+    with_10pct = bool(data.get("adv_with_10pct"))
     b = InlineKeyboardBuilder()
     b.button(text="✅ Подтвердить", callback_data="gd_adv:confirm")
     b.button(text="⬅️ Назад", callback_data="gd_deposit:back:adv_enter_comment")
@@ -4257,6 +4290,7 @@ async def gd_advance_comment_input(
         f"💰 <b>Подтвердите пополнение аванса</b>\n\n"
         f"Сотрудник: <b>{html.escape(str(name))}</b>\n"
         f"Сумма: <b>{amount:,.0f} ₽</b>\n"
+        f"С учетом 10%: <b>{'Да (1:1)' if with_10pct else 'Нет'}</b>\n"
         f"Комментарий: {html.escape(comment or '—')}\n"
         f"Чек: {'📎 прикреплён' if file_id else '— (без чека)'}\n\n"
         f"<i>Сотрудник сам распределит аванс по счетам через своё меню.</i>",
@@ -4294,6 +4328,7 @@ async def gd_advance_confirm(
             payment_file_id=file_id,
             comment=comment,
             wallet_role=data.get("deposit_wallet_role"),
+            with_10pct=bool(data.get("adv_with_10pct")),
         )
     except ValueError as e:
         await cb.message.answer(f"❌ Ошибка: {e}")  # type: ignore[union-attr]
@@ -4308,13 +4343,15 @@ async def gd_advance_confirm(
     await cb.message.answer(  # type: ignore[union-attr]
         f"✅ Аванс #{req_id} пополнен.\n"
         f"Сотрудник: <b>{html.escape(str(name))}</b>\n"
-        f"Сумма: <b>{amount:,.0f} ₽</b>",
+        f"Сумма: <b>{amount:,.0f} ₽</b>"
+        + ("\nС учетом 10%: <b>Да</b>" if bool(data.get("adv_with_10pct")) else ""),
     )
     # Notify сотрудника: текст + пересылка чека.
     notify_text = (
         f"💰 <b>ГД пополнил ваш advance-баланс</b>\n"
-        f"Сумма: <b>{amount:,.0f} ₽</b>\n"
-        f"Комментарий: {html.escape(comment or '—')}\n\n"
+        f"Сумма: <b>{amount:,.0f} ₽</b>"
+        + (" <i>(с учётом 10%)</i>" if bool(data.get("adv_with_10pct")) else "")
+        + f"\nКомментарий: {html.escape(comment or '—')}\n\n"
         f"<i>Распределите аванс по счетам через меню «💰 Распределить аванс».</i>"
     )
     await notifier.safe_send(employee_id, notify_text)
@@ -4609,11 +4646,17 @@ async def gd_deposit_back(
         )
         return
 
+    if target == "adv_ask_10pct":
+        amount = float(data.get("adv_amount") or 0)
+        await state.set_state(GdDepositSG.adv_ask_10pct)
+        await _gd_adv_ask_10pct(cb.message, amount, back_target="adv_enter_amount")
+        return
+
     if target == "adv_attach_receipt":
         amount = float(data.get("adv_amount") or 0)
         b = InlineKeyboardBuilder()
         b.button(text="⏭ Без чека", callback_data="gd_adv:skip_receipt")
-        b.button(text="⬅️ Назад", callback_data="gd_deposit:back:adv_enter_amount")
+        b.button(text="⬅️ Назад", callback_data="gd_deposit:back:adv_ask_10pct")
         b.adjust(1)
         await state.set_state(GdDepositSG.adv_attach_receipt)
         await cb.message.answer(  # type: ignore[union-attr]
