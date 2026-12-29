@@ -483,6 +483,11 @@ async def _handle_field_change(
     changed = data.get("changed_fields", {})
     source = data.get("source", "op")
     actions: list[str] = []
+    # Факт-поля ОП пишем одним UPDATE: у закрытого счёта db.update_invoice
+    # запускает перерасчёт ЗП, и промежуточное состояние (несколько правок
+    # одним событием) не должно списывать переплату по неполным данным.
+    fact_updates: dict[str, Any] = {}
+    fact_actions: list[str] = []
 
     # --- Manager reassignment ---
     new_manager = changed.get("manager")
@@ -517,7 +522,7 @@ async def _handle_field_change(
     new_amount = changed.get("amount")
     if new_amount not in (None, ""):
         old_amount = invoice.get("amount") or 0
-        await db.update_invoice(int(invoice["id"]), amount=new_amount)
+        fact_updates["amount"] = new_amount
         result = await _field_amount_changed(
             invoice, old_amount, new_amount, db, config, notifier, source,
         )
@@ -563,8 +568,8 @@ async def _handle_field_change(
             new_mat_val = float(str(new_mat_fact).replace(",", ".").replace("\xa0", "").replace(" ", "") or 0)
         except (TypeError, ValueError):
             new_mat_val = 0
-        await db.update_invoice(int(invoice["id"]), materials_fact_op=new_mat_val)
-        actions.append("materials_fact_op_updated")
+        fact_updates["materials_fact_op"] = new_mat_val
+        fact_actions.append("materials_fact_op_updated")
 
     # --- Montazh fact (OP) changed ---
     new_mont_fact = changed.get("montazh_fact_op")
@@ -573,8 +578,12 @@ async def _handle_field_change(
             new_mont_val = float(str(new_mont_fact).replace(",", ".").replace("\xa0", "").replace(" ", "") or 0)
         except (TypeError, ValueError):
             new_mont_val = 0
-        await db.update_invoice(int(invoice["id"]), montazh_fact_op=new_mont_val)
-        actions.append("montazh_fact_op_updated")
+        fact_updates["montazh_fact_op"] = new_mont_val
+        fact_actions.append("montazh_fact_op_updated")
+
+    if fact_updates:
+        await db.update_invoice(int(invoice["id"]), **fact_updates)
+        actions.extend(fact_actions)
 
     # --- Deadline changed ---
     new_deadline = changed.get("deadline_days")

@@ -123,6 +123,33 @@ RP_OVERPAY_OFFSET_TYPE = "rp_overpay_offset"
 # строкой — образец rp_overpay_offset выше.
 MGR_OVERPAY_OFFSET_TYPE = "manager_overpay_offset"
 
+# Поля факт-данных ОП, от которых зависят факт-прибыль / факт-ЗП РП и менеджера.
+# Изменение любого из них у уже закрытого счёта запускает повторный перерасчёт
+# (owner 29.12.2026): ОП приносит факты и после закрытия, ЗП не должна устаревать.
+FACT_RECALC_FIELDS = frozenset({
+    "amount",
+    "materials_fact_op",
+    "montazh_fact_op",
+    "logistics_fact_op",
+    "loaders_fact_op",
+    "nds_amount",
+    "taxes_fact_op",
+    "agent_payout_op",
+    "agent_fee",
+    "client_source",
+})
+
+
+def _fact_field_changed(field: str, old_v: Any, new_v: Any) -> bool:
+    """Сравнить факт-поле как в расчёте: 0 ↔ None эквивалентны для сумм."""
+    if field == "client_source":
+        return (old_v or "") != (new_v or "")
+    try:
+        return float(old_v or 0) != float(new_v or 0)
+    except (TypeError, ValueError):
+        return old_v != new_v
+
+
 # ── Оклад РП: выбор месяца (owner 31.10) ──
 # Оклад месяца = 60 000 ТЕЛОМ без надбавки (owner 31.10 п.1); б/н-форма = тело ×1,1.
 RP_OKLAD_MONTHLY = 60_000
@@ -6403,6 +6430,12 @@ class Database:
                 if (old_v or 0) != (new_v or 0):
                     cost_diffs[k] = {"old": old_v, "new": new_v}
 
+            fact_changed = any(
+                _fact_field_changed(k, existing.get(k), updates[k])
+                for k in FACT_RECALC_FIELDS
+                if k in updates
+            )
+
             # Auto-promote zp_manager_status when payout proven from ОП.
             # Когда payout проставлен только в ОП (а в боте FSM не пройден —
             # legacy / offline-flow), это единственный путь синхронизировать
@@ -6491,6 +6524,10 @@ class Database:
                 )
 
             await self.conn.commit()
+            if fact_changed:
+                await self.recalc_zp_facts_if_closed(
+                    int(existing["id"]), reason="op_import",
+                )
             return int(existing["id"])
 
         fields_to_insert: dict[str, Any] = {
@@ -6708,35 +6745,62 @@ class Database:
             )
         except Exception:
             log.exception("update_invoice_status: audit() failed for invoice_id=%s", invoice_id)
-        # Хук пересчёта ЗП РП по факту при закрытии счёта (правило owner 13.11).
-        # ЕДИНАЯ точка: все три пути закрытия (tasks.py, manager_new.py,
-        # _auto_close_credit_invoice) идут через update_invoice_status. Повторный
-        # End безопасен — recalc идемпотентен (трекер rp_overpay_offset).
+        # Хук пересчёта ЗП РП и менеджера по факту при закрытии счёта (правила
+        # owner 13.11 / 14.11). ЕДИНАЯ точка: все три пути закрытия (tasks.py,
+        # manager_new.py, _auto_close_credit_invoice) идут через этот метод.
+        # Повторный End безопасен — recalc идемпотентен (трекеры *_overpay_offset).
         if new_status == "ended":
-            try:
-                await self.recalc_rp_zp_on_end(invoice_id)
-            except Exception:
-                log.exception(
-                    "update_invoice_status: rp_zp fact recalc failed for invoice_id=%s",
-                    invoice_id,
-                )
-                await self._flag_recalc_failure_task(invoice_id, "rp_zp")
-            # Хук пересчёта ЗП менеджеров по факту (правило owner 14.11) — та же
-            # единая точка закрытия; идемпотентен (трекер mgr_overpay_offset).
-            try:
-                await self.recalc_manager_zp_on_end(invoice_id)
-            except Exception:
-                log.exception(
-                    "update_invoice_status: manager_zp fact recalc failed for invoice_id=%s",
-                    invoice_id,
-                )
-                await self._flag_recalc_failure_task(invoice_id, "manager_zp")
+            await self.recalc_zp_facts_if_closed(invoice_id, reason="status_end")
+
+    async def recalc_zp_facts_if_closed(
+        self, invoice_id: int, *, reason: str = "late_fact",
+    ) -> None:
+        """Пересчитать ЗП РП и менеджера по факту, если счёт уже закрыт.
+
+        Закрыт = status='ended' ИЛИ кредитный с montazh_stage='invoice_end'
+        (зеркало гардов recalc_*_on_end). Вызывается при переходе в 'ended'
+        и после поздних факт-данных ОП (импорт листа / update_invoice).
+        Ошибки не роняют вызывающий путь: по каждой роли отдельно, при сбое —
+        задача ГД через _flag_recalc_failure_task.
+        """
+        try:
+            inv = await self.get_invoice(invoice_id)
+        except Exception:
+            log.exception(
+                "recalc_zp_facts_if_closed: load failed invoice_id=%s reason=%s",
+                invoice_id, reason,
+            )
+            await self._flag_recalc_failure_task(invoice_id, "rp_zp")
+            await self._flag_recalc_failure_task(invoice_id, "manager_zp")
+            return
+        if not inv:
+            return
+        credit_closed = bool(inv.get("is_credit")) and \
+            inv.get("montazh_stage") == "invoice_end"
+        if inv.get("status") != "ended" and not credit_closed:
+            return
+        try:
+            await self.recalc_rp_zp_on_end(invoice_id)
+        except Exception:
+            log.exception(
+                "recalc_zp_facts_if_closed: rp_zp failed invoice_id=%s reason=%s",
+                invoice_id, reason,
+            )
+            await self._flag_recalc_failure_task(invoice_id, "rp_zp")
+        try:
+            await self.recalc_manager_zp_on_end(invoice_id)
+        except Exception:
+            log.exception(
+                "recalc_zp_facts_if_closed: manager_zp failed invoice_id=%s reason=%s",
+                invoice_id, reason,
+            )
+            await self._flag_recalc_failure_task(invoice_id, "manager_zp")
 
     async def _flag_recalc_failure_task(self, invoice_id: int, recalc_kind: str) -> None:
-        """№29: recalc по факту упал при закрытии счёта — молчаливый log.exception
-        прятал потерю пересчёта ЗП. Ставим задачу ГД, чтобы провал был виден и
-        до-пересчитан, а не похоронен в логах. Идемпотентно: одна открытая задача
-        на (счёт, вид пересчёта)."""
+        """№29: recalc по факту упал (закрытие/поздние данные ОП) — молчаливый
+        log.exception прятал потерю пересчёта ЗП. Ставим задачу ГД, чтобы провал
+        был виден и до-пересчитан, а не похоронен в логах. Идемпотентно: одна
+        открытая задача на (счёт, вид пересчёта)."""
         from .enums import TaskStatus, TaskType
         try:
             open_tasks = await self.list_open_tasks_by_invoice(
@@ -6770,10 +6834,10 @@ class Database:
                     "auto_recalc_failure": recalc_kind,
                     "title": f"⚠️ Упал пересчёт ЗП по факту (счёт №{inv_num})",
                     "comment": (
-                        f"Пересчёт {recalc_kind} при закрытии счёта №{inv_num} упал "
+                        f"Пересчёт {recalc_kind} по счёту №{inv_num} упал "
                         "с исключением. ЗП по факту НЕ пересчитана — проверьте и "
                         "перезапустите пересчёт (детали в логах: "
-                        "update_invoice_status recalc failed)."
+                        "recalc_zp_facts_if_closed failed)."
                     ),
                     "invoice_id": invoice_id,
                 },
@@ -6791,9 +6855,25 @@ class Database:
     async def update_invoice(
         self, invoice_id: int, **fields: Any
     ) -> None:
-        """Generic update: pass column=value pairs."""
+        """Generic update: pass column=value pairs.
+
+        Изменение факт-полей (FACT_RECALC_FIELDS) у закрытого счёта запускает
+        повторный перерасчёт ЗП; все меняемые факт-поля передавайте одним
+        вызовом, чтобы перерасчёт считался по итоговому состоянию.
+        """
         if not fields:
             return
+        fact_fields = FACT_RECALC_FIELDS.intersection(fields)
+        old_fact: dict[str, Any] = {}
+        if fact_fields:
+            cur = await self.conn.execute(
+                f"SELECT {', '.join(sorted(fact_fields))} FROM invoices WHERE id = ?",
+                (invoice_id,),
+            )
+            row = await cur.fetchone()
+            if row is not None:
+                row_dict = row if isinstance(row, dict) else dict(row)
+                old_fact = {k: row_dict.get(k) for k in fact_fields}
         fields["updated_at"] = to_iso(utcnow())
         set_clause = ", ".join(f"{k} = ?" for k in fields)
         vals = list(fields.values()) + [invoice_id]
@@ -6802,6 +6882,13 @@ class Database:
             tuple(vals),
         )
         await self.conn.commit()
+        if old_fact and any(
+            _fact_field_changed(k, old_fact.get(k), fields.get(k))
+            for k in fact_fields
+        ):
+            await self.recalc_zp_facts_if_closed(
+                invoice_id, reason="update_invoice",
+            )
 
     async def set_invoice_docs_paper_signed(
         self, invoice_id: int, signed: bool = True, actor_id: int | None = None,
