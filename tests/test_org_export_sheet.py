@@ -212,11 +212,12 @@ def test_invoices_eu_ex_and_op_bridge_columns() -> None:
     """Слово владельца 01.01.2027: расчётные данные ЛК пишутся в Invoices EU–EX,
     «Импорт ОП» читает их из CH–CK (формула-мост по номеру счёта)."""
     header = INVOICES_HEADER
-    assert len(header) == 154, len(header)
+    assert len(header) == 155, len(header)
     assert header[150] == "Серия профиля"
     assert header[151] == "Цвет профиля"
     assert header[152] == "Тип стекла"
     assert header[153] == "Площадь м²"
+    assert header[154] == "Тип перегородки"
 
     svc = GoogleSheetsService(
         SheetsConfig(
@@ -233,6 +234,7 @@ def test_invoices_eu_ex_and_op_bridge_columns() -> None:
             "profile_color": "RAL 9006",
             "glass_type": "5мм Сырое",
             "area_m2": 12.5,
+            "partition_type": "Каркасная",
         },
         "САБ", None, row=2, is_new=True,
     )
@@ -240,22 +242,26 @@ def test_invoices_eu_ex_and_op_bridge_columns() -> None:
     assert cells[151] == "RAL 9006", cells[151]
     assert cells[152] == "5мм Сырое", cells[152]
     assert cells[153] == 12.5, cells[153]
+    assert cells[154] == "Каркасная", cells[154]
 
     letters = GoogleSheetsService.op_column_letters()
     assert letters["profile_series"] == "CH", letters["profile_series"]
     assert letters["profile_color"] == "CI", letters["profile_color"]
     assert letters["glass_type"] == "CJ", letters["glass_type"]
     assert letters["area_m2"] == "CK", letters["area_m2"]
+    assert letters["partition_type"] == "CL", letters["partition_type"]
 
-    row = [""] * 89
+    row = [""] * 90
     row[4] = "261231-1САБ"
     row[85] = "OFFICE Standart"
     row[86] = "RAL 9006"
     row[87] = "5мм Сырое"
     row[88] = "12.5"
+    row[89] = "Каркасная"
     parsed = svc._parse_op_row(row)
     assert parsed is not None
     assert parsed["profile_series"] == "OFFICE Standart", parsed
     assert parsed["profile_color"] == "RAL 9006", parsed
     assert parsed["glass_type"] == "5мм Сырое", parsed
     assert abs(float(parsed["area_m2"]) - 12.5) < 0.01, parsed
+    assert parsed["partition_type"] == "Каркасная", parsed

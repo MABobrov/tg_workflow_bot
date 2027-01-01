@@ -609,6 +609,7 @@ async def _export_org_objects(
             str(invoice.get("profile_color") or ""),
             str(invoice.get("glass_type") or ""),
             float(invoice.get("area_m2") or 0) or "",
+            str(invoice.get("partition_type") or ""),
         ])
 
     count = await sheets.upsert_org_export(rows)

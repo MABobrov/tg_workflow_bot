@@ -891,6 +891,7 @@ class Database:
             ("invoices", "profile_series", "TEXT"),          # серия профиля
             ("invoices", "profile_color", "TEXT"),           # цвет профиля
             ("invoices", "glass_type", "TEXT"),              # тип стекла
+            ("invoices", "partition_type", "TEXT"),          # тип перегородки (система)
             # Карточка Игорю «🏗 Новый объект»: когда ушла и когда он нажал «Взять в работу»
             ("invoices", "new_object_notified_at", "TEXT"),
             ("invoices", "new_object_taken_at", "TEXT"),
@@ -6362,6 +6363,7 @@ class Database:
             "profile_color",
             "glass_type",
             "area_m2",
+            "partition_type",
             "op_row_index",
         }
 

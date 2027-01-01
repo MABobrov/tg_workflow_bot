@@ -387,13 +387,15 @@ INVOICES_HEADER = [
     #   ⚠️ Строго ПОСЛЕДНЯЯ: индексы cells[...] числовые, вставка в середину
     #   сдвинула бы весь модуль.
     "Ожидает оплаты",         # 149 (ET) — pending_cost_total (поданные, не оплаченные)
-    # — Расчётные данные из ЛК сотрудника (сайт → Invoices EU–EX → «Импорт ОП»
-    #   формулой по номеру счёта), слово владельца 01.01.2027. Индексы 150–153
-    #   (EU–EX) добавлены в конец, чтобы полная перезапись Invoices их не стирала.
+    # — Расчётные данные из ЛК сотрудника (сайт → Invoices EU–EY → «Импорт ОП»
+    #   формулой по номеру счёта), слово владельца 01.01.2027; 02.01.2027 добавлен
+    #   «Тип перегородки». Индексы 150–154 (EU–EY) в конце, чтобы полная перезапись
+    #   Invoices их не стирала.
     "Серия профиля",          # 150 (EU) — profile_series
     "Цвет профиля",           # 151 (EV) — profile_color
     "Тип стекла",             # 152 (EW) — glass_type
     "Площадь м²",             # 153 (EX) — area_m2
+    "Тип перегородки",        # 154 (EY) — partition_type
 ]
 
 # Column indices the bot NEVER overwrites (manual-only + formula)
@@ -1756,11 +1758,12 @@ class GoogleSheetsService:
             except (ValueError, TypeError):
                 pass
 
-        # EU–EX (150–153): расчётные данные из ЛК для «Орг.Объектов»
+        # EU–EY (150–154): расчётные данные из ЛК для «Орг.Объектов»
         cells[150] = str(invoice.get("profile_series") or "")
         cells[151] = str(invoice.get("profile_color") or "")
         cells[152] = str(invoice.get("glass_type") or "")
         cells[153] = invoice.get("area_m2") if invoice.get("area_m2") not in (None, "") else ""
+        cells[154] = str(invoice.get("partition_type") or "")
 
         return cells
 
@@ -2166,6 +2169,8 @@ class GoogleSheetsService:
         "Цвет профиля",              # AF — profile_color
         "Тип стекла",                # AG — glass_type
         "Площадь м²",                # AH — area_m2
+        # Слово владельца 02.01.2027: тип перегородки (система расчёта) для «Тип» Орг.Объектов
+        "Тип перегородки",           # AI — partition_type
     ]
 
     async def upsert_org_export(self, rows: list[list[Any]]) -> int:
@@ -2510,6 +2515,7 @@ class GoogleSheetsService:
         86: "profile_color",             # CI: Цвет профиля
         87: "glass_type",                # CJ: Тип стекла
         88: "area_m2",                   # CK: Площадь м²
+        89: "partition_type",            # CL: Тип перегородки
         # 51, 52 removed (2026-04-21): BA/BB in Импорт ОП are operator-entered
         # manually, bot should not copy them. Use cost_card.margin (BL) instead.
         # idx 60/62/63/64 (BI/BK/BL/BM, «Оперативная прибыль компании») — НЕ маплим

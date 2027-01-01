@@ -112,6 +112,7 @@ async def _mk_invoice(db: Database, number: str = "311226-1КВ") -> int:
         profile_color="белый",
         glass_type="Триплекс 8",
         area_m2=12.5,
+        partition_type="Каркасная",
     )
     return inv_id
 
@@ -297,13 +298,14 @@ def test_close_material_requests_for_payment_group(tmp_path, monkeypatch) -> Non
 def test_org_export_new_columns_deadlines_profile_glass_area(tmp_path) -> None:
     """AC–AH выгрузки: сроки, дата оконч. сроков, профиль, стекло, площадь."""
     header = GoogleSheetsService.ORG_EXPORT_HEADER
-    assert len(header) == 34, len(header)
+    assert len(header) == 35, len(header)
     assert header[28] == "Сроки (дн)"
     assert header[29] == "Дата оконч. сроков"
     assert header[30] == "Серия профиля"
     assert header[31] == "Цвет профиля"
     assert header[32] == "Тип стекла"
     assert header[33] == "Площадь м²"
+    assert header[34] == "Тип перегородки"
 
     async def scenario():
         db = await _mk_db(tmp_path)
@@ -319,10 +321,11 @@ def test_org_export_new_columns_deadlines_profile_glass_area(tmp_path) -> None:
     count, sheets = asyncio.run(scenario())
     assert count == 1
     row = sheets.rows[0]
-    assert len(row) == 34, len(row)
+    assert len(row) == 35, len(row)
     assert row[28] == 30, row
     assert row[29] == "2027-01-30", row
     assert row[30] == "ПВХ 70", row
     assert row[31] == "белый", row
     assert row[32] == "Триплекс 8", row
     assert abs(float(row[33]) - 12.5) < 0.01, row
+    assert row[34] == "Каркасная", row
