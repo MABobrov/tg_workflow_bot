@@ -1555,6 +1555,8 @@ async def start_invoice_end(message: Message, state: FSMContext, db: Database) -
 
 def _invoice_docs_lines(inv: dict[str, Any]) -> list[str]:
     """Строки статуса документов (ЭДО / у кого оригиналы) — эталон _show_invoice_end_conditions."""
+    if bool(inv.get("is_credit")):
+        return []  # кредитные счета — ЭДО и документы не касаются (owner 01.01.2027)
     lines: list[str] = []
     if bool(inv.get("docs_edo_signed")):
         lines.append("📄 Первичные: подписаны в ЭДО")
@@ -1600,20 +1602,22 @@ async def _show_invoice_end_conditions(
     )
 
     # Показываем информацию о документах: ЭДО или оригиналы
-    primary_edo = bool(inv.get("docs_edo_signed"))
-    closing_edo = bool(inv.get("edo_signed"))
-    primary_h = inv.get("docs_originals_holder")
-    closing_h = inv.get("closing_originals_holder")
+    # Кредитные счета — ЭДО и документы не касаются (owner 01.01.2027).
+    if not bool(inv.get("is_credit")):
+        primary_edo = bool(inv.get("docs_edo_signed"))
+        closing_edo = bool(inv.get("edo_signed"))
+        primary_h = inv.get("docs_originals_holder")
+        closing_h = inv.get("closing_originals_holder")
 
-    if primary_edo:
-        text += "\n📄 Первичные: подписаны в ЭДО"
-    elif primary_h:
-        text += f"\n📁 Оригиналы первичных: у {'ГД' if primary_h == 'gd' else 'менеджера'}"
+        if primary_edo:
+            text += "\n📄 Первичные: подписаны в ЭДО"
+        elif primary_h:
+            text += f"\n📁 Оригиналы первичных: у {'ГД' if primary_h == 'gd' else 'менеджера'}"
 
-    if closing_edo:
-        text += "\n📄 Закрывающие: подписаны в ЭДО"
-    elif closing_h:
-        text += f"\n📁 Оригиналы закрывающих: у {'ГД' if closing_h == 'gd' else 'менеджера'}"
+        if closing_edo:
+            text += "\n📄 Закрывающие: подписаны в ЭДО"
+        elif closing_h:
+            text += f"\n📁 Оригиналы закрывающих: у {'ГД' if closing_h == 'gd' else 'менеджера'}"
 
     # Вопрос ГД «Счёт оплачен 100%?» больше НЕ уходит отдельным сообщением
     # (owner 22.08: «объедини в одну»). Здесь только считаем, нужен ли он, и
@@ -1652,6 +1656,12 @@ async def invoice_end_select(
         return
 
     await state.update_data(invoice_id=invoice_id)
+
+    # Кредитный счёт: ЭДО и документы его не касаются (owner 01.01.2027) —
+    # не спрашиваем про оригиналы/ЭДО, сразу к условиям.
+    if bool(inv.get("is_credit")):
+        await _show_invoice_end_conditions(cb, state, db, config, notifier, invoice_id)
+        return
 
     # Сначала проверяем ЭДО — если подписано, оригиналы не нужны
     primary_edo = bool(inv.get("docs_edo_signed"))
@@ -1719,6 +1729,11 @@ async def invoice_end_primary_originals(
         await cb.message.answer("❌ Счёт не найден.")  # type: ignore[union-attr]
         return
 
+    # Кредитный счёт: ЭДО не касается (owner 01.01.2027) — старые кнопки не пишут флаги.
+    if bool(inv.get("is_credit")):
+        await _show_invoice_end_conditions(cb, state, db, config, notifier, invoice_id)
+        return
+
     if holder == "edo":
         await db.set_invoice_docs_edo_signed(invoice_id, True, actor_id=cb.from_user.id)
         await cb.message.answer(  # type: ignore[union-attr]
@@ -1769,6 +1784,11 @@ async def invoice_end_closing_originals(
     inv = await db.get_invoice(invoice_id)
     if not inv:
         await cb.message.answer("❌ Счёт не найден.")  # type: ignore[union-attr]
+        return
+
+    # Кредитный счёт: ЭДО не касается (owner 01.01.2027) — старые кнопки не пишут флаги.
+    if bool(inv.get("is_credit")):
+        await _show_invoice_end_conditions(cb, state, db, config, notifier, invoice_id)
         return
 
     if holder == "edo":
@@ -2834,6 +2854,20 @@ async def edo_finalize(
     description = data.get("description")
     comment = data.get("comment", "")
     attachments = data.get("attachments", [])
+
+    # Кредитный счёт: ЭДО и бухгалтерия его не касаются (owner 01.01.2027).
+    edo_inv = None
+    edo_invoice_id = data.get("edo_invoice_id")
+    if edo_invoice_id:
+        edo_inv = await db.get_invoice(int(edo_invoice_id))
+    if edo_inv is None and invoice_number:
+        edo_inv = await db.get_invoice_by_number(str(invoice_number).strip())
+    if edo_inv and bool(edo_inv.get("is_credit")):
+        await state.clear()
+        await cb.message.answer(  # type: ignore[union-attr]
+            "🏦 Кредитный счёт — ЭДО и бухгалтерия его не касаются. Запрос не отправлен."
+        )
+        return
 
     acc_id = await resolve_default_assignee(db, config, Role.ACCOUNTING)
     if not acc_id:

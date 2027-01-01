@@ -4598,8 +4598,8 @@ async def _show_edo_dashboard(
     requests = await db.list_edo_requests(requested_by=user_id, limit=30)
     counts = await db.count_edo_requests_by_user(user_id)
 
-    # #40: Счета в работе для подписания УПД
-    work_invoices = await db.list_invoices_in_work(limit=20, only_regular=True, include_credit=True)
+    # #40: Счета в работе для подписания УПД (кредитные не берём — ЭДО их не касается)
+    work_invoices = await db.list_invoices_in_work(limit=20, only_regular=True)
 
     if not requests:
         b = InlineKeyboardBuilder()
@@ -4684,7 +4684,8 @@ async def rp_edo_upd_list(cb: CallbackQuery, db: Database) -> None:
     if not await require_role_callback(cb, db, roles=[Role.RP]):
         return
     await cb.answer()
-    invoices = await db.list_invoices_in_work(limit=20, only_regular=True, include_credit=True)
+    # Кредитные счета — ЭДО и бухгалтерия их не касаются (owner 01.01.2027).
+    invoices = await db.list_invoices_in_work(limit=20, only_regular=True)
     if not invoices:
         await cb.message.answer("✅ Нет счетов в работе.")  # type: ignore[union-attr]
         return
@@ -4717,6 +4718,11 @@ async def rp_edo_upd_create(
     inv = await db.get_invoice(inv_id)
     if not inv:
         await cb.message.answer("❌ Счёт не найден.")  # type: ignore[union-attr]
+        return
+    if bool(inv.get("is_credit")):
+        await cb.message.answer(  # type: ignore[union-attr]
+            "🏦 Кредитный счёт — ЭДО и бухгалтерия его не касаются. Запрос не отправлен."
+        )
         return
 
     from ..services.assignment import resolve_default_assignee
