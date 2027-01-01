@@ -464,6 +464,38 @@ def _add_business_days(iso: str, n: int) -> str:
     return d.isoformat()
 
 
+async def sync_igor_organizer_days(
+    db: Database, sheets: GoogleSheetsService,
+) -> bool:
+    """Сверить секции «Органайзер Игорь» с БД по текущим номерам счетов.
+
+    После обновления выгрузки объект мог сменить слот — старые I/J и надписи
+    в чужой секции чистятся, актуальные дни пишутся по montazh_days_json.
+    """
+    try:
+        numbers = await asyncio.to_thread(sheets.read_igor_section_numbers_sync)
+    except Exception:
+        log.warning("sync_igor_organizer_days: чтение номеров секций failed", exc_info=True)
+        return False
+    days_by_number: dict[str, list[str]] = {}
+    for num in numbers:
+        if not num or num in days_by_number:
+            continue
+        try:
+            inv = await db.get_invoice_by_number(num)
+            days_by_number[num] = (
+                await db.get_montazh_days(int(inv["id"])) if inv else []
+            )
+        except Exception:
+            log.warning("sync_igor_organizer_days: дни для %s failed", num, exc_info=True)
+            days_by_number[num] = []
+    try:
+        return await asyncio.to_thread(sheets.sync_igor_days_sync, days_by_number)
+    except Exception:
+        log.warning("sync_igor_organizer_days: запись листа failed", exc_info=True)
+        return False
+
+
 async def _export_org_objects(
     db: Database,
     sheets: GoogleSheetsService,
@@ -579,7 +611,9 @@ async def _export_org_objects(
             float(invoice.get("area_m2") or 0) or "",
         ])
 
-    return await sheets.upsert_org_export(rows)
+    count = await sheets.upsert_org_export(rows)
+    await sync_igor_organizer_days(db, sheets)
+    return count
 
 
 async def refresh_org_export(db: Database, sheets: GoogleSheetsService) -> int:

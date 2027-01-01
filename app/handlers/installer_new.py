@@ -764,30 +764,11 @@ async def _finalize_invoice_ok(
                                     f"ZP-статус → confirmed, BT не пополнен.",
                                 )
 
-        # Set actual completion date (Дата Факт).
-        # owner 24.11 (баги 24.08 / 16.11): монтажник «Счёт ОК» ставил «Дата Факт»
-        # счётам в работе — с непогашенным долгом счёт уезжал в закрытые.
-        # Гейт: единая формула check_close_conditions (долг<=0 ИЛИ подтверждение ГД)
-        # — та же, что у всех путей закрытия (owner 22.09 «Счёт End при долге — ошибка»).
-        today_iso = datetime.now().strftime("%Y-%m-%d")
-        _close_block_reason = None
-        try:
-            _conds = await db.check_close_conditions(invoice_id)
-            if not _conds.get("no_debts"):
-                _close_block_reason = "по счёту есть непогашенный долг"
-        except Exception:
-            log.exception("invoice_ok: check_close_conditions failed invoice_id=%s", invoice_id)
-        if _close_block_reason:
-            log.info(
-                "invoice_ok: Дата Факт НЕ поставлена — счёт в работе: %s (%s)",
-                invoice_id, _close_block_reason,
-            )
-        else:
-            await db.conn.execute(
-                "UPDATE invoices SET actual_completion_date = ? WHERE id = ? AND actual_completion_date IS NULL",
-                (today_iso, invoice_id),
-            )
-            await db.conn.commit()
+        # «Счёт ОК» — стадия invoice_ok, счёт ещё в работе. «Дата Факт»
+        # ставится только при реальном закрытии (Счет End / кредитный invoice_end),
+        # а не по одному лишь отсутствию долга: иначе счёт в работе уезжает
+        # в закрытые (01.01.2027: 26923-1КВ).
+        log.info("invoice_ok: Дата Факт не ставится — счёт в работе (id=%s)", invoice_id)
 
         inv = await db.get_invoice(invoice_id)
         if not inv:
@@ -801,10 +782,11 @@ async def _finalize_invoice_ok(
         # _auto_close_credit_invoice (ЗП монтаж выплачена, долг, status) общие.
         try:
             from ..services.sheet_commands import _auto_close_credit_invoice
-            if inv.get("is_credit") and not _close_block_reason:
+            _fact_existing = str(inv.get("actual_completion_date") or "").strip()
+            if inv.get("is_credit") and _fact_existing:
                 _closed32 = await _auto_close_credit_invoice(
                     invoice=inv,
-                    fact_date=str(inv.get("actual_completion_date") or today_iso),
+                    fact_date=_fact_existing,
                     db=db,
                     integrations=integrations,
                     notifier=notifier,
@@ -844,14 +826,7 @@ async def _finalize_invoice_ok(
             actor_field="От",
         )
 
-        # Write Дата Факт back to source ОП spreadsheet
-        try:
-            if integrations and integrations.sheets and not _close_block_reason:
-                await integrations.sheets.write_date_fact_to_op(
-                    inv["invoice_number"], today_iso,
-                )
-        except Exception as e:
-            log.warning("Failed to write Дата Факт to ОП: %s", e)
+        # Дата Факт в ОП не пишется: «Счёт ОК» её не выставляет (счёт в работе).
 
         # Notify manager + RP (deduplicated to avoid double-sending when same person)
         manager_id = inv.get("created_by")
@@ -2717,6 +2692,10 @@ async def _close_readiness_cards(
         await db.clear_readiness_card_msgs(oid)
 
 
+def _instcal_empty_days_hint(pick: str | None) -> str:
+    return "Сначала выберите объект, затем дни" if pick else "Не выбран ни один день."
+
+
 @router.callback_query(F.data == "instcal:confirm")
 async def installer_calendar_confirm(
     cb: CallbackQuery, db: Database, state: FSMContext,
@@ -2731,7 +2710,7 @@ async def installer_calendar_confirm(
         await cb.answer("Календарь устарел — откройте заново.", show_alert=True)
         return
     if not day_map:
-        await cb.answer("Не выбран ни один день.", show_alert=True)
+        await cb.answer(_instcal_empty_days_hint(pick), show_alert=True)
         return
 
     # (а) БД бота — montazh_days_json по каждому объекту; (б) лист
@@ -4849,6 +4828,105 @@ async def installer_work_view_card(
                     await cb.message.answer(f"💬 {cap}")  # type: ignore[union-attr]
             except Exception:
                 pass
+
+
+@router.callback_query(F.data.startswith("instwork:take:"))
+async def installer_new_object_take(
+    cb: CallbackQuery, db: Database, config: Config, notifier: Notifier,
+) -> None:
+    """«⏳ Взять в работу» в карточке «🏗 Новый объект» (owner 31.12.2026).
+
+    Идемпотентно: повторный клик (старая карточка в чате) не шлёт уведомления
+    второй раз — только гасит кнопку в «✅ В работе». Уведомления РП и ГД.
+    """
+    if not await require_role_callback(cb, db, roles=[Role.INSTALLER]):
+        return
+    u = cb.from_user
+    if not u:
+        await cb.answer()
+        return
+    try:
+        invoice_id = int((cb.data or "").split(":")[-1])
+    except (ValueError, IndexError):
+        await cb.answer()
+        return
+    inv = await db.get_invoice(invoice_id)
+    if not inv:
+        await cb.answer("Счёт не найден.", show_alert=True)
+        return
+    num = inv.get("invoice_number") or f"#{invoice_id}"
+
+    def _taken_kb() -> Any:
+        _b = InlineKeyboardBuilder()
+        _b.button(text="✅ В работе", callback_data=f"instwork:taken:{invoice_id}")
+        _b.adjust(1)
+        return _b.as_markup()
+
+    if inv.get("new_object_taken_at"):
+        await cb.answer("Уже в работе ✅")
+        try:
+            await cb.message.edit_reply_markup(reply_markup=_taken_kb())  # type: ignore[union-attr]
+        except Exception:
+            pass
+        return
+
+    from ..utils import to_iso, utcnow
+    _now = to_iso(utcnow())
+    cur = await db.conn.execute(
+        "UPDATE invoices SET new_object_taken_at = ?, updated_at = ? "
+        "WHERE id = ? AND (new_object_taken_at IS NULL OR TRIM(new_object_taken_at) = '')",
+        (_now, _now, invoice_id),
+    )
+    await db.conn.commit()
+    if cur.rowcount == 0:
+        await cb.answer("Уже в работе ✅")
+        try:
+            await cb.message.edit_reply_markup(reply_markup=_taken_kb())  # type: ignore[union-attr]
+        except Exception:
+            pass
+        return
+
+    await cb.answer("✅ Принято")
+    try:
+        await db.audit(
+            actor_id=int(u.id), action="installer_took_work",
+            entity="invoice", entity_id=str(invoice_id),
+            payload={"invoice_number": num, "username": getattr(u, "username", "") or ""},
+        )
+    except Exception:
+        log.exception("installer_took_work: audit failed inv=%s", invoice_id)
+
+    who = await get_initiator_label(db, u.id)
+    msg = (
+        f"🏗 <b>Новый объект взят в работу: №{num}</b>\n"
+        f"👤 {who}\n\n"
+        f"📍 Адрес: {inv.get('object_address') or '—'}\n"
+    )
+    recipients: list[int] = []
+    try:
+        rp_id = await resolve_default_assignee(db, config, Role.RP)
+        if rp_id:
+            recipients.append(int(rp_id))
+    except Exception:
+        log.exception("installer_took_work: RP lookup failed")
+    gd_id = await resolve_default_assignee(db, config, Role.GD)
+    if gd_id and int(gd_id) not in recipients:
+        recipients.append(int(gd_id))
+    for rid in recipients:
+        try:
+            await notifier.safe_send(rid, msg)
+        except Exception:
+            log.warning("installer_took_work: notify %s failed inv=%s", rid, invoice_id)
+    try:
+        await cb.message.edit_reply_markup(reply_markup=_taken_kb())  # type: ignore[union-attr]
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data.startswith("instwork:taken:"))
+async def installer_new_object_taken(cb: CallbackQuery) -> None:
+    """Кнопка «✅ В работе» — объект уже взят, просто подтверждаем нажатие."""
+    await cb.answer("✅ Уже в работе")
 
 
 @router.callback_query(F.data.startswith("inst_work:price_ok:"))

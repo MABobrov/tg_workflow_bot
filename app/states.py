@@ -95,6 +95,7 @@ class SearchProjectSG(StatesGroup):
 class OrderMaterialSG(StatesGroup):
     """Заказ материалов: профиль / стекло / прочее (РП)"""
     project = State()
+    invoice = State()         # счёт объекта — оплата ляжет в себестоимость
     material_type = State()   # профиль / стекло / ЛДСП / ГКЛ / сэндвич / нестандарт
     supplier = State()
     description = State()     # спецификация / размеры

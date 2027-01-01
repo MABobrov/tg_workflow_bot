@@ -1515,6 +1515,24 @@ async def invoice_start_confirm(
     if rp_id:
         await notifier.safe_send(int(rp_id), mgr_msg)
 
+    # Слово владельца 31.12.2026: автозаявки на материалы «Металл» и «Стекло»
+    # (РП — карточка «📦 Заявка на материалы» с «📎 Счёт ГД», ГД — задача-заявка
+    # source=material_request) и отдельная карточка Игорю «🏗 Новый объект»
+    # с кнопкой «⏳ Взять в работу» (рядом с auto_montazh «🔨 Новый счёт»).
+    try:
+        from ..services.material_requests import create_material_requests
+        await create_material_requests(
+            db, config, notifier, inv,
+            actor_id=cb.from_user.id, rp_id=int(rp_id) if rp_id else None,
+        )
+    except Exception:
+        log.exception("invoice_start_confirm: material requests failed inv=%s", invoice_id)
+    try:
+        from ..services.new_object import notify_new_object
+        await notify_new_object(db, notifier, inv)
+    except Exception:
+        log.exception("invoice_start_confirm: new object card failed inv=%s", invoice_id)
+
 
 # =====================================================================
 # СЧЕТ END (InvoiceEndSG)

@@ -2671,6 +2671,8 @@ async def _build_gd_debts_section(db: "Database") -> str:
 
     def _marker(num: str, role: str) -> str:
         u = (num or "").upper()
+        for lat, cyr in (("SAB", "САБ"), ("KIA", "КИА"), ("NPN", "НПН"), ("VK", "ВК"), ("KV", "КВ")):
+            u = u.replace(lat, cyr)
         if "КИА" in u:
             return "КИА"
         if "НПН" in u:
@@ -6427,6 +6429,10 @@ async def build_gd_task_labels(db: "Database", tasks: list[dict[str, Any]]) -> d
                 parts = [f"❓ Бухгалтер: {_gd_one_line(p.get('question_text'), 48)}"]
             elif ttype == "self_reminder":
                 parts = [f"⏰ {_gd_one_line(p.get('comment'), 56) or 'Напоминание'}"]
+            elif ttype == "gd_task" and str(p.get("source") or "") in (
+                "site_invoice_start", "manager_invoice_start",
+            ):
+                parts = ["💼 Счёт в работу", inv, _gd_money(p.get("amount"))]
             else:
                 parts = [task_type_label(ttype), inv, _gd_money(p.get("amount") or p.get("total"))]
             label = " · ".join(x for x in parts if x)

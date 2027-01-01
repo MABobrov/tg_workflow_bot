@@ -4630,10 +4630,35 @@ class GoogleSheetsService:
             "IFERROR(REGEXEXTRACT(a;\"(?:г|д|п)\\.\\s*([^,]+)\");a))));\"\")"
         )
 
-    def _igor_day_formula(self, week: int, col: int) -> str:
-        # Число месяца: понедельник текущей недели + (неделя-1)*7 + смещение колонки
+    def _igor_day_formula(self, week: int, col: int, sec_row: int | None = None) -> str:
+        # Число месяца: понедельник текущей недели + (неделя-1)*7 + смещение колонки.
+        # В секции (sec_row) надпись «Монтаж 1» показывается только если полная
+        # дата клетки есть в списке J — статичный текст сдвигался при смене недель.
         n = (week - 1) * 7 + col
-        return f"=DAY(TODAY()-WEEKDAY(TODAY();2)+1+{n})"
+        d = f"TODAY()-WEEKDAY(TODAY();2)+1+{n}"
+        if sec_row is None:
+            return f"=DAY({d})"
+        return (
+            f'=IF($J${sec_row}="";DAY({d});'
+            f'IF(ISNUMBER(FIND(TEXT({d};"dd.mm.yyyy");$J${sec_row}));'
+            f'"{self.IGOR_MONTAZH_LABEL}";DAY({d})))'
+        )
+
+    def _igor_grid(self, sec_row: int) -> list[list[str]]:
+        return [
+            [self._igor_day_formula(w, c, sec_row) for c in range(7)]
+            for w in (1, 2, 3)
+        ]
+
+    def _igor_cf_formula(self, sec_row: int) -> str:
+        d = (
+            f"TODAY()-WEEKDAY(TODAY();2)+1+(COLUMN()-2)"
+            f"+(ROW()-{sec_row + 2})*7"
+        )
+        return (
+            f'=IF($J${sec_row}="";FALSE();'
+            f'ISNUMBER(FIND(TEXT({d};"dd.mm.yyyy");$J${sec_row})))'
+        )
 
     IGOR_MONTAZH_LABEL = "Монтаж 1"  # группа 1 = Игорь (группа 2 = «Наёмники»)
 
@@ -4677,50 +4702,10 @@ class GoogleSheetsService:
                 row = grid[hdr + 1 + w]
                 row[0] = f"Нед {w}"
                 for c in range(7):
-                    row[1 + c] = self._igor_day_formula(w, c)
+                    row[1 + c] = self._igor_day_formula(w, c, r)
         rng = f"A4:J{last}"
         ws.update(values=grid, range_name=rng, value_input_option="USER_ENTERED")
-        # Условное форматирование: зелёный фон клетки дня, если число есть в списке I секции
-        rules = []
-        for i in range(self.IGOR_SECTIONS):
-            r = self._igor_sec_row(i)
-            grid_rng = f"B{r + 2}:H{r + 4}"
-            formula = (f"=ISNUMBER(MATCH(B{r + 2};SPLIT($I${r};\",\");0))")
-            rules.append({
-                "addConditionalFormatRule": {
-                    "rule": {
-                        "ranges": [{"sheetId": ws.id, "startRowIndex": r + 1, "endRowIndex": r + 4,
-                                    "startColumnIndex": 1, "endColumnIndex": 8}],
-                        "booleanRule": {
-                            "condition": {"type": "CUSTOM_FORMULA", "values": [{"userEnteredValue": formula}]},
-                            "format": {"backgroundColor": {"red": 0.85, "green": 0.95, "blue": 0.75}},
-                        },
-                    },
-                    "index": len(rules),
-                }
-            })
-        sp.client.batch_update(sp.id, {"requests": rules})
-        # Подсветка клеток с надписью «Монтаж …» (текстовая клетка не матчится
-        # числовым MATCH-правилом) — одно правило на все секции.
-        text_ranges = [
-            {"sheetId": ws.id, "startRowIndex": self._igor_sec_row(i) + 2,
-             "endRowIndex": self._igor_sec_row(i) + 5,
-             "startColumnIndex": 1, "endColumnIndex": 8}
-            for i in range(self.IGOR_SECTIONS)
-        ]
-        sp.client.batch_update(sp.id, {"requests": [{
-            "addConditionalFormatRule": {
-                "rule": {
-                    "ranges": text_ranges,
-                    "booleanRule": {
-                        "condition": {"type": "TEXT_CONTAINS",
-                                      "values": [{"userEnteredValue": "Монтаж"}]},
-                        "format": {"backgroundColor": {"red": 0.85, "green": 0.95, "blue": 0.75}},
-                    },
-                },
-                "index": len(rules),
-            }
-        }]})
+        self._igor_rules_sync(sp, ws, force_replace=True)
         back = ws.get_values(f"A{self._igor_sec_row(0)}:H{self._igor_sec_row(0) + 4}")
         log.info("Igor organizer built: sections=%d range=%s back0=%s",
                  self.IGOR_SECTIONS, rng, str(back[0])[:80])
@@ -4731,54 +4716,84 @@ class GoogleSheetsService:
             return False
         return await asyncio.to_thread(self.build_igor_organizer_sync)
 
-    def _igor_ensure_text_rule(self, sp, ws) -> None:
-        """Добавить правило подсветки «Монтаж*» (TEXT_CONTAINS), если его ещё нет
-        на листе. Идемпотентно: при каждой записи дней проверяем наличие."""
+    def _igor_cf_rules(self, sp, ws) -> list[dict]:
+        meta = sp.fetch_sheet_metadata(
+            params={"fields": "sheets(properties(sheetId),conditionalFormats)"}
+        )
+        for sh in meta.get("sheets", []):
+            if sh.get("properties", {}).get("sheetId") == ws.id:
+                return sh.get("conditionalFormats", []) or []
+        return []
+
+    def _igor_rules_sync(self, sp, ws, *, force_replace: bool = False) -> None:
+        """Канонические правила подсветки: по полной дате из J, без дублей.
+        Старые числовые правила (MATCH по I) и TEXT_CONTAINS снимаются."""
+        desired = [
+            self._igor_cf_formula(self._igor_sec_row(i))
+            for i in range(self.IGOR_SECTIONS)
+        ]
         try:
-            meta = sp.client.get(
-                f"/spreadsheets/{sp.id}?fields=sheets(data(conditionalFormats))"
-            )
-            rules = meta["sheets"][0].get("data", [{}])[0].get("conditionalFormats", [])
-            for rule in rules:
-                cond = rule.get("booleanRule", {}).get("condition", {})
-                if cond.get("type") == "TEXT_CONTAINS" and any(
-                    "Монтаж" in str(v.get("userEnteredValue", "")) for v in cond.get("values", [])
-                ):
-                    return
+            existing = self._igor_cf_rules(sp, ws)
         except Exception as e:
             log.warning("Igor organizer: не удалось прочитать правила подсветки: %s", e)
             return
-        text_ranges = [
-            {"sheetId": ws.id, "startRowIndex": self._igor_sec_row(i) + 2,
-             "endRowIndex": self._igor_sec_row(i) + 5,
-             "startColumnIndex": 1, "endColumnIndex": 8}
-            for i in range(self.IGOR_SECTIONS)
-        ]
-        sp.client.batch_update(sp.id, {"requests": [{
-            "addConditionalFormatRule": {
-                "rule": {
-                    "ranges": text_ranges,
-                    "booleanRule": {
-                        "condition": {"type": "TEXT_CONTAINS",
-                                      "values": [{"userEnteredValue": "Монтаж"}]},
-                        "format": {"backgroundColor": {"red": 0.85, "green": 0.95, "blue": 0.75}},
+        if not force_replace and len(existing) == len(desired):
+            forms = []
+            for rule in existing:
+                cond = (rule.get("booleanRule") or {}).get("condition", {})
+                vals = cond.get("values") or []
+                forms.append(
+                    str(vals[0].get("userEnteredValue", ""))
+                    if cond.get("type") == "CUSTOM_FORMULA" and vals else ""
+                )
+            if all(f in forms for f in desired):
+                return
+        if existing:
+            reqs = [
+                {"deleteConditionalFormatRule": {
+                    "sheetId": ws.id, "index": len(existing) - 1 - k,
+                }}
+                for k in range(len(existing))
+            ]
+            sp.client.batch_update(sp.id, {"requests": reqs})
+        reqs = []
+        for i, formula in enumerate(desired):
+            r = self._igor_sec_row(i)
+            reqs.append({
+                "addConditionalFormatRule": {
+                    "rule": {
+                        "ranges": [{
+                            "sheetId": ws.id,
+                            "startRowIndex": r + 1, "endRowIndex": r + 4,
+                            "startColumnIndex": 1, "endColumnIndex": 8,
+                        }],
+                        "booleanRule": {
+                            "condition": {
+                                "type": "CUSTOM_FORMULA",
+                                "values": [{"userEnteredValue": formula}],
+                            },
+                            "format": {
+                                "backgroundColor": {
+                                    "red": 0.85, "green": 0.95, "blue": 0.75,
+                                },
+                            },
+                        },
                     },
-                },
-                "index": 100,
-            }
-        }]})
+                    "index": i,
+                }
+            })
+        if reqs:
+            sp.client.batch_update(sp.id, {"requests": reqs})
 
     def write_igor_days_sync(self, invoice_number: str, day_numbers: list[str], day_texts: list[str]) -> bool:
         """Записать выбранные дни в секцию объекта (по № счёта в A секции).
-        I — числа месяца для зелёной подсветки, J — даты текстом. Прежние записи
+        I — числа месяца для подсветки, J — даты текстом. Прежние записи
         этого счёта в других секциях стираются (объект мог сменить слот)."""
         if not self.cfg.enabled:
             return False
         gc = self._get_client()
         sp = gc.open_by_key(self.cfg.spreadsheet_id)
         ws = sp.worksheet(self.IGOR_ORG_SHEET)
-        first = self._igor_sec_row(0)
-        last = self._igor_sec_row(self.IGOR_SECTIONS - 1)
         accs = [ws.cell(self._igor_sec_row(i), 1).value or "" for i in range(self.IGOR_SECTIONS)]
         target = None
         for i, acc in enumerate(accs):
@@ -4787,39 +4802,69 @@ class GoogleSheetsService:
         if target is None:
             log.warning("Igor organizer: счёт %s не найден в секциях", invoice_number)
             return False
-        self._igor_ensure_text_rule(sp, ws)
+        self._igor_rules_sync(sp, ws)
         nums = ",".join(str(n) for n in day_numbers)
         texts = ", ".join(str(t) for t in day_texts)
-        # Клетки сетки с надписью «Монтаж 1» (№347): даты → недели 1–3/колонки B–H.
-        cells: set[tuple[int, int]] = set()
-        for t in day_texts:
-            try:
-                wc = self._igor_cell_for_date(datetime.strptime(str(t).strip(), "%d.%m.%Y").date())
-                if wc:
-                    cells.add(wc)
-            except ValueError:
-                log.warning("Igor organizer: не разобрана дата %r", t)
+        batch = []
         for i, acc in enumerate(accs):
             r = self._igor_sec_row(i)
             if i == target:
-                ws.update_cell(r, 9, nums)   # I
-                ws.update_cell(r, 10, texts)  # J
-                # Сетка секции: выбранные клетки — надпись, остальные — DAY-формула
-                # (восстанавливаем формулу в освободившихся клетках).
-                grid = [[self.IGOR_MONTAZH_LABEL if (w, c) in cells
-                         else self._igor_day_formula(w, c)
-                         for c in range(7)] for w in (1, 2, 3)]
-                ws.update(values=grid, range_name=f"B{r + 2}:H{r + 4}",
-                          value_input_option="USER_ENTERED")
+                batch.append({"range": f"I{r}:J{r}", "values": [[nums, texts]]})
+                batch.append({"range": f"B{r + 2}:H{r + 4}", "values": self._igor_grid(r)})
             elif str(acc).strip() == str(invoice_number).strip():
-                ws.update_cell(r, 9, "")
-                ws.update_cell(r, 10, "")
-                # Слот освобождён — вернуть DAY-формулы во все клетки секции
-                grid = [[self._igor_day_formula(w, c) for c in range(7)] for w in (1, 2, 3)]
-                ws.update(values=grid, range_name=f"B{r + 2}:H{r + 4}",
-                          value_input_option="USER_ENTERED")
+                batch.append({"range": f"I{r}:J{r}", "values": [["", ""]]})
+                batch.append({"range": f"B{r + 2}:H{r + 4}", "values": self._igor_grid(r)})
+        if batch:
+            ws.batch_update(batch, value_input_option="USER_ENTERED")
         back = ws.cell(self._igor_sec_row(target), 9).value or ""
         log.info("Igor days written: %s -> I%d=%s", invoice_number, self._igor_sec_row(target), back)
+        return True
+
+    def read_igor_section_numbers_sync(self) -> list[str]:
+        if not self.cfg.enabled:
+            return []
+        gc = self._get_client()
+        sp = gc.open_by_key(self.cfg.spreadsheet_id)
+        ws = sp.worksheet(self.IGOR_ORG_SHEET)
+        first = self._igor_sec_row(0)
+        last = self._igor_sec_row(self.IGOR_SECTIONS - 1)
+        vals = ws.get_values(f"A{first}:A{last}")
+        out = []
+        for i in range(self.IGOR_SECTIONS):
+            k = i * self.IGOR_SEC_H
+            cell = vals[k][0] if k < len(vals) and vals[k] else ""
+            out.append(str(cell).strip())
+        return out
+
+    def sync_igor_days_sync(self, days_by_number: dict[str, list[str]]) -> bool:
+        """Сверить все секции с БД: у каждой секции I/J и динамическая сетка
+        по её текущему номеру счёта (устаревшие слоты чистятся)."""
+        if not self.cfg.enabled:
+            return False
+        gc = self._get_client()
+        sp = gc.open_by_key(self.cfg.spreadsheet_id)
+        ws = sp.worksheet(self.IGOR_ORG_SHEET)
+        first = self._igor_sec_row(0)
+        last = self._igor_sec_row(self.IGOR_SECTIONS - 1)
+        vals = ws.get_values(f"A{first}:J{last}")
+        batch = []
+        for i in range(self.IGOR_SECTIONS):
+            k = i * self.IGOR_SEC_H
+            row = vals[k] if k < len(vals) else []
+            acc = str(row[0]).strip() if row else ""
+            days_iso = sorted(
+                str(d) for d in (days_by_number.get(acc) or []) if len(str(d)) >= 10
+            )
+            nums = ",".join(str(int(d[8:10])) for d in days_iso)
+            texts = ", ".join(f"{d[8:10]}.{d[5:7]}.{d[0:4]}" for d in days_iso)
+            r = self._igor_sec_row(i)
+            batch.append({"range": f"I{r}:J{r}", "values": [[nums, texts]]})
+            batch.append({"range": f"B{r + 2}:H{r + 4}", "values": self._igor_grid(r)})
+        if batch:
+            for chunk in self._chunked(batch, 200):
+                ws.batch_update(chunk, value_input_option="USER_ENTERED")
+        self._igor_rules_sync(sp, ws)
+        log.info("Igor organizer synced from DB: sections=%d", self.IGOR_SECTIONS)
         return True
 
     async def write_igor_days(self, invoice_number: str, day_numbers: list[str], day_texts: list[str]) -> bool:

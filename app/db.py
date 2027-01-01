@@ -891,6 +891,9 @@ class Database:
             ("invoices", "profile_series", "TEXT"),          # серия профиля
             ("invoices", "profile_color", "TEXT"),           # цвет профиля
             ("invoices", "glass_type", "TEXT"),              # тип стекла
+            # Карточка Игорю «🏗 Новый объект»: когда ушла и когда он нажал «Взять в работу»
+            ("invoices", "new_object_notified_at", "TEXT"),
+            ("invoices", "new_object_taken_at", "TEXT"),
             # Метка монт. группы 2 (Наёмники) хранится в переназначенном edo_task_id
             # (уже есть в CREATE TABLE) — отдельный столбец montazh_group не заводим.
             ("users", "zp_init_done", "INTEGER DEFAULT 0"),
@@ -6161,6 +6164,10 @@ class Database:
 
     def _infer_invoice_creator_role(self, invoice_number: str) -> str:
         number_upper = (invoice_number or "").upper()
+        # 31.12.2026, слово владельца: латинские двойники букв в аббревиатуре номера
+        # (261222-1SAB) — та же аббревиатура: SAB→САБ, KIA→КИА, KV→КВ, NPN→НПН, VK→ВК.
+        for lat, cyr in (("SAB", "САБ"), ("KIA", "КИА"), ("NPN", "НПН"), ("VK", "ВК"), ("KV", "КВ")):
+            number_upper = number_upper.replace(lat, cyr)
         # Счета «САБ» ведёт ГД (owner 15.10/19.10): та же статистика и процессы, что у
         # материнских счетов менеджеров, но ЗП менеджера по ним не начисляется.
         if "САБ" in number_upper:
@@ -7736,6 +7743,30 @@ class Database:
         уже проставленную дату (в т.ч. руками из «Импорт ОП») не перетираем.
         """
         if str(invoice.get("actual_completion_date") or "").strip():
+            return None
+        # Дата Факт — только у действительно закрытого счёта. Метка AZ «Счет End»
+        # бывает display-only (BS «Монтаж Факт» > 0 у счёта в работе) — по ней
+        # одной дату ставить нельзя (01.01.2027: 26923-1КВ).
+        inv_fresh = invoice
+        try:
+            _fresh = await self.get_invoice(invoice_id)
+            if _fresh:
+                inv_fresh = _fresh
+        except Exception:
+            log.exception("fact_date_autofill: get_invoice failed for %s", invoice_id)
+        _closed = str(inv_fresh.get("status") or "") == "ended" or (
+            bool(inv_fresh.get("is_credit"))
+            and str(inv_fresh.get("montazh_stage") or "") == "invoice_end"
+        )
+        if not _closed:
+            log.info(
+                "fact_date_autofill: %s — пропуск, счёт не закрыт "
+                "(status=%s, montazh_stage=%s, is_credit=%s)",
+                invoice_id,
+                inv_fresh.get("status"),
+                inv_fresh.get("montazh_stage"),
+                inv_fresh.get("is_credit"),
+            )
             return None
         # owner 24.11 (баги 24.08 / 16.11): дата факта не ставится счётам в
         # работе — единый гейт no_debts из check_close_conditions (долг<=0
@@ -9511,6 +9542,8 @@ class Database:
 
         def _mgr_key(label: str) -> str | None:
             u = (label or "").upper()
+            for lat, cyr in (("SAB", "САБ"), ("KIA", "КИА"), ("NPN", "НПН"), ("VK", "ВК"), ("KV", "КВ")):
+                u = u.replace(lat, cyr)
             if "КИА" in u:
                 return "kia"
             if "КВ" in u:

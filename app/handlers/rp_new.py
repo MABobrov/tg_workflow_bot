@@ -2799,206 +2799,11 @@ async def _do_montazh_assign(
     cb: CallbackQuery, db: Database, invoice_id: int, attachments: list[dict],
     integrations: IntegrationHub | None = None,
 ) -> None:
-    """Общая логика назначения счёта монтажнику."""
-    inv = await db.get_invoice(invoice_id)
-    if not inv:
-        await cb.message.answer("❌ Счёт не найден.")  # type: ignore[union-attr]
-        return
+    """Общая логика назначения счёта монтажнику (ручная отправка РП)."""
+    from ..services.montazh_assign import assign_invoice_to_installer
 
-    installers = await db.find_users_by_role("installer")
-    if not installers:
-        await cb.message.answer("❌ Нет активных монтажников.")  # type: ignore[union-attr]
-        return
-    installer = installers[0]
-    installer_uid = installer.telegram_id
-
-    import json
-    from datetime import datetime
-    att_json = json.dumps(attachments, ensure_ascii=False) if attachments else None
-    _now = datetime.now().isoformat()
-    # №83: оптимистичный гард стадии в самом UPDATE (зеркало фильтра списка
-    # «➕ Счёт в работу») — старая кнопка/гонка не перезапишет работающий счёт.
-    cur = await db.conn.execute(
-        "UPDATE invoices SET assigned_to = ?, edo_task_id = NULL, montazh_stage = ?, "
-        "montazh_assign_attachments_json = ?, montazh_assigned_at = ?, updated_at = ? "
-        "WHERE id = ? AND (montazh_stage IS NULL OR montazh_stage IN ('none','assigned'))",
-        (installer_uid, MontazhStage.ASSIGNED, att_json, _now, _now, invoice_id),
-    )
-    await db.conn.commit()
-    if cur.rowcount == 0:
-        await cb.message.answer(  # type: ignore[union-attr]
-            f"⚠️ Счёт №{inv.get('invoice_number', '?')} уже в работе у монтажной группы — "
-            "повторное назначение не выполнено."
-        )
-        return
-    if integrations:
-        await integrations.sync_invoice_row(invoice_id)
-
-    num = inv.get("invoice_number", "?")
-    addr = card_addr(inv.get("object_address"))
-
-    # Тип менеджера из номера
-    if "КИА" in num:
-        mgr_label = "КИА"
-        lead_name = inv.get("lead_kia_name") or ""
-        lead_phone = inv.get("lead_kia_phone") or ""
-    elif "НПН" in num:
-        mgr_label = "НПН"
-        lead_name = inv.get("lead_npn_name") or ""
-        lead_phone = inv.get("lead_npn_phone") or ""
-    elif "САБ" in num:
-        # Счёт ГД: лид-колонок у САБ нет — ниже fallback на client_name.
-        mgr_label = "САБ"
-        lead_name = ""
-        lead_phone = ""
-    else:
-        mgr_label = "КВ"
-        lead_name = inv.get("lead_kv_name") or ""
-        lead_phone = inv.get("lead_kv_phone") or ""
-    if not lead_name:
-        lead_name = inv.get("client_name") or ""
-
-    # Монтаж — расч. сумма по коэффициентам (б/н ×0.67 +10% надбавка, кредит ×0.95
-    # без надбавки), как в карточке монтажника «В работу». Lazy-import (circular import).
-    from .installer_new import _calc_est_montazh, _calc_est_montazh_base, _is_credit, _price_ok_target
-    est_val = _calc_est_montazh(inv)
-    est_base = _calc_est_montazh_base(inv)
-
-    # Дедлайн
-    from datetime import date as _date, datetime as _dt
-    dl_str = ""
-    days_left_str = ""
-    dl_raw = inv.get("deadline_end_date")
-    if dl_raw:
-        try:
-            dl_date = _dt.fromisoformat(str(dl_raw)).date()
-            days_left = (dl_date - _date.today()).days
-            dl_str = dl_date.strftime("%d.%m.%Y")
-            if days_left < 0:
-                # 07.12: просроченный дедлайн в карточке «Новый счёт» — мусор;
-                # срок остаётся, «Осталось» не выводим
-                days_left_str = ""
-            elif days_left == 0:
-                days_left_str = "сегодня"
-            else:
-                days_left_str = f"{days_left} дн."
-        except (ValueError, TypeError):
-            pass
-
-    # Карточка — эталон-v2 через format_card_section (1-в-1 с карточкой монтажника
-    # из списка «🔨 В Работу», installer_work_view_card): итог строкой «Итого» в
-    # теле, разделитель пробелами, Монтаж двумя строками (б/н) / одной (кредит).
-    from ..utils import format_card_section
-
-    def _f(n: float) -> str:
-        return f"{float(n):,.0f}₽".replace(",", " ")
-
-    items: list[tuple[str, str]] = [
-        ("Менеджер", mgr_label),
-        ("Адрес", addr),
-    ]
-    if lead_name:
-        items.append(("Клиент", lead_name))
-    # телефон скрыт для монтажника
-    # 07.12 (owner): Игорю не просрочка, а ориентировочная дата готовности
-    # металла из органайзера (дата оплаты металла + 4 раб. дня, как мост K).
-    metal_ready = ""
-    _mr = str(inv.get("readiness_metal") or "").strip()
-    if _mr:
-        try:
-            from ..services.sheets_sync import _add_business_days
-            from datetime import date as _d2
-            metal_ready = _d2.fromisoformat(_add_business_days(_mr[:10], 4)).strftime("%d.%m.%Y")
-        except (ValueError, TypeError):
-            metal_ready = ""
-    if metal_ready:
-        items.append(("Металл (ориент.)", metal_ready))
-    _glass = str(inv.get("readiness_glass") or "").strip()[:10]
-    if _glass:
-        try:
-            items.append(("Стекло готово", _dt.fromisoformat(_glass).strftime("%d.%m.%Y")))
-        except (ValueError, TypeError):
-            items.append(("Стекло готово", _glass))
-    else:
-        items.append(("Стекло готово", "нет данных"))
-    _days = []
-    try:
-        _rd = inv.get("montazh_days_json")
-        if isinstance(_rd, str) and _rd.strip():
-            import json as _json
-            _rd = _json.loads(_rd)
-        if isinstance(_rd, list):
-            for _x in sorted(str(x)[:10] for x in _rd if str(x or "").strip()):
-                try:
-                    _days.append(_dt.fromisoformat(_x).strftime("%d.%m.%Y"))
-                except (ValueError, TypeError):
-                    _days.append(_x)
-    except (ValueError, TypeError):
-        _days = []
-    items.append(("Дни монтажа", ", ".join(_days) if _days else "не выбраны"))
-    # 07.12 (owner): по стоимости ЗП монтаж — согласованная сумма (расчёт −30%)
-    # и для б.н. ещё строка «+10%» (= кнопке «🔨 В работу»); кредит — без +10%.
-    _agreed = _price_ok_target(inv)
-    if _agreed:
-        if _is_credit(inv):
-            items.append(("ЗП монтаж", _f(_agreed)))
-        else:
-            items.append(("ЗП монтаж", _f(_agreed / 1.10)))
-            items.append(("ЗП монтаж +10%", _f(_agreed)))
-    # 07.12 (owner): суть работ — комментарий из счёта (не прочерк/пусто)
-    comment = (inv.get("description") or "").strip()
-    if comment and set(comment) - set("-—–_. "):
-        items.append(("Комментарий", comment))
-    card_text = format_card_section(
-        emoji="🔨",
-        title=f"Новый счёт: №{num}",
-        items=items,
-        total=None,
-        width=32,
-        compact=True,
-    ) + "\n\nНажмите «🔨 В Работу» для подтверждения."
-
-    # 07.12: кнопки принятия сразу под карточкой (1-в-1 с карточкой из списка
-    # «🔨 В Работу»), а не только через меню.
-    from aiogram.utils.keyboard import InlineKeyboardBuilder
-    _target = int(round(_price_ok_target(inv)))
-    kb = InlineKeyboardBuilder()
-    kb.button(text=f"🔨 В работу ({_target:,}₽)", callback_data=f"inst_work:price_ok:{invoice_id}")
-    kb.button(text="✏️ Изменить сумму", callback_data=f"inst_work:price_edit:{invoice_id}")
-    kb.adjust(1)
-
-    # Уведомление монтажнику
-    try:
-        await cb.bot.send_message(installer_uid, card_text, reply_markup=kb.as_markup())  # type: ignore[union-attr]
-        # Отправить вложения
-        for a in attachments:
-            try:
-                ft = a.get("file_type", "")
-                fid = a.get("file_id", "")
-                cap = a.get("caption", "")
-                if ft == "photo":
-                    await cb.bot.send_photo(installer_uid, fid, caption=cap or None)  # type: ignore[union-attr]
-                elif ft == "video":
-                    await cb.bot.send_video(installer_uid, fid, caption=cap or None)  # type: ignore[union-attr]
-                elif ft == "document":
-                    await cb.bot.send_document(installer_uid, fid, caption=cap or None)  # type: ignore[union-attr]
-                elif ft == "text" and cap:
-                    await cb.bot.send_message(installer_uid, f"💬 {cap}")  # type: ignore[union-attr]
-            except Exception:
-                pass
-    except Exception:
-        pass
-
-    installer_name = installer.username or installer.full_name or str(installer_uid)
-    att_note = f" с {len(attachments)} вложениями" if attachments else ""
-    await cb.message.answer(  # type: ignore[union-attr]
-        f"✅ Счёт №{num} отправлен монтажнику @{installer_name}{att_note}",
-    )
-    # Owner 22.08: у штатной группы (Игорь) ввода суммы ЗП монтажа у РП нет и не
-    # было — её согласует сам монтажник авто-сметой. Карточка «💰 ЗП монтаж» здесь
-    # больше НЕ отправляется: редакция от 16.07 слала её после ЛЮБОГО назначения,
-    # и через неё 06.08 по счёту 26721-1НПН прошёл ввод РП мимо правила
-    # (audit_log 8786: введено 15 000, записано 17 000 с надбавкой).
+    _ok, _text = await assign_invoice_to_installer(db, cb.bot, invoice_id, attachments, integrations)
+    await cb.message.answer(_text)  # type: ignore[union-attr]
 
 
 @router.callback_query(F.data == "rp_montazh:back_menu")
@@ -4038,6 +3843,47 @@ async def rp_work_return_ok(
 # =====================================================================
 
 
+@router.callback_query(F.data.regexp(r"^rp_work:send_inv_gd_mat:\d+:(metal|glass)$"))
+async def rp_work_send_inv_gd_mat_start(
+    cb: CallbackQuery, state: FSMContext, db: Database,
+) -> None:
+    """«📎 Счёт ГД» из карточки «📦 Заявка на материалы» (owner 31.12.2026).
+
+    Тип материала уже известен из заявки — шаг выбора типа пропускаем,
+    в потоке остаётся только сумма (дальше вложения → комментарий → срок).
+    """
+    if not await require_role_callback(cb, db, roles=[Role.RP]):
+        return
+    await cb.answer()
+    parts = (cb.data or "").split(":")
+    try:
+        invoice_id = int(parts[3])
+    except (ValueError, IndexError):
+        return
+    from ..enums import MATERIAL_TYPE_LABELS, MaterialType
+    mat_code = parts[4] if len(parts) > 4 else ""
+    if mat_code not in {MaterialType.METAL, MaterialType.GLASS}:
+        return
+    inv = await db.get_invoice(invoice_id)
+    if not inv:
+        await cb.message.answer("❌ Счёт не найден.")  # type: ignore[union-attr]
+        return
+
+    await state.clear()
+    await state.set_state(RpSupplierInvoiceSG.amount)
+    await state.update_data(
+        invoice_id=invoice_id, attachments=[], sinv_prefill_mat=mat_code,
+    )
+
+    num = inv.get("invoice_number") or f"#{invoice_id}"
+    await cb.message.answer(  # type: ignore[union-attr]
+        f"📎 <b>Счёт от поставщика → ГД</b>\n"
+        f"Счёт: №{num}\n"
+        f"Тип: {MATERIAL_TYPE_LABELS.get(mat_code, mat_code)}\n\n"
+        "💰 Введите сумму счёта на оплату:",
+    )
+
+
 @router.callback_query(F.data.regexp(r"^rp_work:send_inv_gd:\d+$"))
 async def rp_work_send_inv_gd_start(
     cb: CallbackQuery, state: FSMContext, db: Database,
@@ -4075,11 +3921,33 @@ async def rp_sinv_amount(message: Message, state: FSMContext) -> None:
         await message.answer("⚠️ Введите число (сумму счёта):")
         return
     await state.update_data(sinv_amount=amount)
+    data = await state.get_data()
+    prefill = data.get("sinv_prefill_mat")
+    if prefill:
+        # «📎 Счёт ГД» из автозаявки на материалы: тип уже задан заявкой
+        # (owner 31.12.2026) — шаг выбора типа пропускаем.
+        await state.update_data(sinv_material_type=prefill)
+        await _rp_sinv_ask_attach(message, state)
+        return
     from ..keyboards import material_type_kb
     await state.set_state(RpSupplierInvoiceSG.material_type)
     await message.answer(
         "📦 Выберите тип материала/услуги:",
         reply_markup=material_type_kb(prefix="rp_sinv_mat"),
+    )
+
+
+async def _rp_sinv_ask_attach(message: Message, state: FSMContext) -> None:
+    """Шаг вложений счёта: попросить файл(ы) или пропустить к комментарию."""
+    await state.set_state(RpSupplierInvoiceSG.attachments)
+    b = InlineKeyboardBuilder()
+    b.button(text="⏭ Без файлов → Комментарий", callback_data="rp_sinv:skip_attach")
+    b.button(text="❌ Отмена", callback_data="rp_sinv:cancel")
+    b.adjust(1)
+    await message.answer(
+        "📎 Прикрепите файл(ы) счёта (документ или фото).\n"
+        "Когда все файлы прикреплены — нажмите кнопку:",
+        reply_markup=b.as_markup(),
     )
 
 
@@ -4092,17 +3960,7 @@ async def rp_sinv_material(cb: CallbackQuery, state: FSMContext) -> None:
     await cb.answer()
     mat_code = (cb.data or "").split(":", 1)[1]
     await state.update_data(sinv_material_type=mat_code)
-
-    await state.set_state(RpSupplierInvoiceSG.attachments)
-    b = InlineKeyboardBuilder()
-    b.button(text="⏭ Без файлов → Комментарий", callback_data="rp_sinv:skip_attach")
-    b.button(text="❌ Отмена", callback_data="rp_sinv:cancel")
-    b.adjust(1)
-    await cb.message.answer(  # type: ignore[union-attr]
-        "📎 Прикрепите файл(ы) счёта (документ или фото).\n"
-        "Когда все файлы прикреплены — нажмите кнопку:",
-        reply_markup=b.as_markup(),
-    )
+    await _rp_sinv_ask_attach(cb.message, state)  # type: ignore[arg-type]
 
 
 @router.message(RpSupplierInvoiceSG.attachments)
@@ -4382,20 +4240,48 @@ async def _rp_sinv_finalize(
     sinv_amount: float = float(data.get("sinv_amount") or 0)
     sinv_material_type: str = data.get("sinv_material_type") or "extra_mat"
 
+    # Слово владельца 31.12.2026: автозаявка на материалы (source=material_request)
+    # у ГД — не настоящий счёт, а карточка-напоминание. Присланный РП счёт
+    # заменяет её молча (без экрана «замена или отдельный расход?»).
+    _req_ids: list[int] = []
+    _exact_req: list[int] = []
+    _real_pending: list[dict[str, Any]] = []
+    if invoice_id:
+        for _t in await find_open_gd_invoice_tasks(db, invoice_id, sinv_material_type):
+            _tp = try_json_loads(_t.get("payload_json"))
+            if isinstance(_tp, dict) and _tp.get("source") == "material_request":
+                _req_ids.append(int(_t["id"]))
+                _exact_req.append(int(_t["id"]))
+            else:
+                _real_pending.append(_t)
+        # Заявка той же группы материалов, но другого кода (metal ↔ profile):
+        # новый счёт закрывает её молча, но «заменой» она не считается.
+        try:
+            from ..services.material_requests import request_codes_for_payment
+            for _mt2 in request_codes_for_payment(sinv_material_type):
+                if _mt2 == sinv_material_type:
+                    continue
+                for _t in await find_open_gd_invoice_tasks(db, invoice_id, _mt2):
+                    _tp = try_json_loads(_t.get("payload_json"))
+                    if isinstance(_tp, dict) and _tp.get("source") == "material_request":
+                        _req_ids.append(int(_t["id"]))
+        except Exception:
+            log.debug("rp_sinv_finalize: material request sibling scan failed", exc_info=True)
+        if replace_task_id is None and _exact_req and not _real_pending:
+            replace_task_id = _exact_req[0]
+
     # Повторная отправка (owner 14.10): по счёту и статье у ГД уже висит
     # неоплаченный счёт (любая сумма) — РП решает, замена это или отдельный расход.
-    if not force and invoice_id:
-        pending = await find_open_gd_invoice_tasks(db, invoice_id, sinv_material_type)
-        if pending:
-            _inv0 = await db.get_invoice(int(invoice_id))
-            text, kb = build_sinv_replace_prompt(
-                pending,
-                invoice_number=(_inv0.get("invoice_number") if _inv0 else None) or f"#{invoice_id}",
-                material_type=sinv_material_type, new_amount=sinv_amount,
-                repl_cb="rp_sinv:repl:", sep_cb="rp_sinv:force", cancel_cb="rp_sinv:cancel",
-            )
-            await event_msg.answer(text, reply_markup=kb)
-            return
+    if not force and invoice_id and _real_pending:
+        _inv0 = await db.get_invoice(int(invoice_id))
+        text, kb = build_sinv_replace_prompt(
+            _real_pending,
+            invoice_number=(_inv0.get("invoice_number") if _inv0 else None) or f"#{invoice_id}",
+            material_type=sinv_material_type, new_amount=sinv_amount,
+            repl_cb="rp_sinv:repl:", sep_cb="rp_sinv:force", cancel_cb="rp_sinv:cancel",
+        )
+        await event_msg.answer(text, reply_markup=kb)
+        return
 
     # Защита от дублей: тот же счёт + сумма + тип, уже оплаченный, требует
     # явного подтверждения «Всё равно отправить».
@@ -4485,11 +4371,28 @@ async def _rp_sinv_finalize(
                 extra={"replaced_by_task_id": int(task["id"])},
             )
         if _closed:
-            _ra, _rd = gd_invoice_task_brief(_old, config.timezone)  # type: ignore[arg-type]
-            replaced = f"{_ra:,.0f}₽ от {_rd}".replace(",", " ")
+            _old_p = try_json_loads(_old.get("payload_json")) if _old else None
+            if not (isinstance(_old_p, dict) and _old_p.get("source") == "material_request"):
+                _ra, _rd = gd_invoice_task_brief(_old, config.timezone)  # type: ignore[arg-type]
+                replaced = f"{_ra:,.0f}₽ от {_rd}".replace(",", " ")
             await db.update_task_payload(int(task["id"]), {"replaces_task_id": int(replace_task_id)})
         else:
             replace_failed = True
+
+    # Заявки на материалы (source=material_request) по этой же статье закрываются
+    # новым счётом — иначе у ГД повиснут две карточки: заявка и живой счёт.
+    for _rid in _req_ids:
+        if int(_rid) in {int(task["id"]), int(replace_task_id or 0)}:
+            continue
+        try:
+            await close_gd_invoice_task(
+                db, int(_rid), note="Заявка закрыта — РП прислал счёт",
+                reason="material_request_fulfilled",
+                actor_id=from_user.id if from_user else 0,
+                extra={"replaced_by_task_id": int(task["id"])},
+            )
+        except Exception:
+            log.exception("rp_sinv_finalize: не закрылась заявка ГД #%s", _rid)
 
     initiator = await get_initiator_label(db, from_user.id) if from_user else "?"
     mat_label = MATERIAL_TYPE_LABELS.get(sinv_material_type, sinv_material_type)

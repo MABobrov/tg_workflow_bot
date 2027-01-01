@@ -342,6 +342,79 @@ _TASKCOMPLETE_ALLOWED_TYPES: frozenset[str] = frozenset({
 })
 
 
+_INVOICE_START_GD_SOURCES = frozenset({"site_invoice_start", "manager_invoice_start"})
+
+
+def _invoice_start_invoice_id(task: dict[str, Any]) -> int | None:
+    """invoice_id задачи «Счёт в работу» (ЛК сайта / менеджер → ГД), иначе None."""
+    if task.get("type") != TaskType.GD_TASK:
+        return None
+    payload = try_json_loads(task.get("payload_json")) or {}
+    if str(payload.get("source") or "") not in _INVOICE_START_GD_SOURCES:
+        return None
+    try:
+        return int(payload.get("invoice_id") or 0) or None
+    except (TypeError, ValueError):
+        return None
+
+
+async def _invoice_start_open_card_text(db: Database, task: dict[str, Any]) -> str | None:
+    """Карточка «Счёт в работу»: счёт, от кого, адрес, сумма, клиент и статус.
+
+    Owner 31.12.2026 (задача #856): стандартная карточка «Задача от ГД» не говорила,
+    что это за задача и что подтверждается, а «Завершить» закрывала её мимо оплаты.
+    """
+    inv_id = _invoice_start_invoice_id(task)
+    if not inv_id:
+        return None
+    payload = try_json_loads(task.get("payload_json")) or {}
+    inv: dict[str, Any] = {}
+    try:
+        inv = await db.get_invoice(inv_id) or {}
+    except Exception:
+        inv = {}
+    num = inv.get("invoice_number") or payload.get("invoice_number") or "—"
+    addr = inv.get("object_address") or payload.get("address") or "—"
+    try:
+        _raw_amount = inv.get("amount") if inv.get("amount") is not None else payload.get("amount")
+        amount = float(_raw_amount or 0)
+    except (TypeError, ValueError):
+        amount = 0.0
+    client = inv.get("client_name") or "—"
+    pay_label = "🏦 Кред" if inv.get("is_credit") else "б/н"
+    client_source = str(inv.get("client_source") or "own")
+    src_label = "📋 Лид от ГД (75/25)" if client_source == "gd_lead" else "👤 Клиент менеджера (50/50)"
+    if payload.get("source") == "site_invoice_start":
+        who = "Сайт (кабинет сотрудника)"
+    else:
+        who = "—"
+        mgr_id = payload.get("manager_id") or payload.get("sender_id")
+        if mgr_id:
+            try:
+                u = await db.get_user_optional(int(mgr_id))
+                full = (getattr(u, "full_name", None) or "").strip()
+                uname = getattr(u, "username", None) if u else None
+                who = full or (f"@{uname}" if uname else "—")
+            except Exception:
+                pass
+    if task.get("status") == TaskStatus.DONE:
+        status_line = "✅ <b>Задача закрыта</b>"
+    elif task.get("status") == TaskStatus.IN_PROGRESS or task.get("accepted_at"):
+        status_line = "📥 <b>Взята в работу — ждёт подтверждения оплаты</b>"
+    else:
+        status_line = "⏳ <b>Ждёт подтверждения ГД</b>"
+    return (
+        f"💼 <b>Счёт в работу: №{html.escape(str(num))}</b>\n"
+        f"👤 От: {html.escape(str(who))}\n\n"
+        f"📍 Адрес: {html.escape(str(addr))}\n"
+        f"💰 Сумма: {amount:,.0f}₽\n"
+        f"💳 Тип: {pay_label}\n"
+        f"🏢 Клиент: {html.escape(str(client))}\n"
+        f"🔗 Источник: {src_label}\n\n"
+        f"{status_line}"
+    )
+
+
 async def send_task_open_card(
     target, db: Database, config: Config, task: dict, viewer_role, project=None,
 ) -> None:
@@ -353,6 +426,13 @@ async def send_task_open_card(
     [[feedback_card_template_standard]]
     """
     await enrich_task_invoice_label(db, task)
+    _inv_start_text = await _invoice_start_open_card_text(db, task)
+    if _inv_start_text:
+        await target.answer(
+            _inv_start_text,
+            reply_markup=task_actions_kb(task, viewer_role=viewer_role),
+        )
+        return
     # ЗП РП 10% / Оклад РП: эталонная карточка запроса (От/счета/Итого/статус) +
     # кнопки Выплатить/Отклонить — тот же вид, что уведомление РП→ГД и «Прочие ЗП».
     if task.get("type") in (TaskType.ZP_RP, TaskType.RP_SALARY):
@@ -545,7 +625,7 @@ async def task_actions(
         await answer_service(cb.message, _task_take_text(task, project))  # type: ignore[arg-type]
         # GD_TASK (owner 16.11): сразу после «Взять в работу» — возможность
         # комментария постановщику-ГД, не дожидаясь «Завершить».
-        if task.get("type") == TaskType.GD_TASK and cb.message:
+        if task.get("type") == TaskType.GD_TASK and cb.message and not _invoice_start_invoice_id(task):
             _pl = try_json_loads(task.get("payload_json")) or {}
             _src = str(_pl.get("source") or "")
             _channel = _src.split(":", 1)[1] if _src.startswith("chat_proxy:") and ":" in _src else "rp"
@@ -1203,7 +1283,21 @@ async def task_actions_part2(
         # With project — open full supplier payment flow
         await _safe_edit_task_markup(cb.message, reply_markup=None)
         await state.clear()
-        await state.update_data(project_id=int(project["id"]), source_order_task_id=int(task_id))
+        # Заказ материалов привязан к счёту объекта (слово 31.12.2026): предзаполняем
+        # родительский счёт и статью расхода, иначе оплата уйдёт без себестоимости.
+        _ord_mat_code = {
+            "профиль": "profile",
+            "стекло": "glass",
+        }.get(((_order_payload or {}).get("material_type") or "").strip().lower())
+        _ord_prefill: dict[str, Any] = {
+            "project_id": int(project["id"]),
+            "source_order_task_id": int(task_id),
+        }
+        if _order_inv_id:
+            _ord_prefill["parent_invoice_id"] = int(_order_inv_id)
+        if _ord_mat_code:
+            _ord_prefill["material_type"] = _ord_mat_code
+        await state.update_data(**_ord_prefill)
         await state.set_state(SupplierPaymentSG.supplier)
         await cb.message.answer(
             "💸 <b>Оплата поставщику</b>\n"
@@ -1606,6 +1700,16 @@ async def task_actions_part2(
         if task.get("status") not in active_statuses:
             await cb.answer("Эта задача уже закрыта.", show_alert=True)
             return
+        # «Счёт в работу» (ЛК сайта / менеджер → ГД): оплата подтверждается ТОЛЬКО
+        # кнопкой «✅ Подтвердить оплату» (invstart_confirm). «Завершить» закрывала
+        # задачу мимо оплаты — случай #856 (31.12.2026), счёт остался pending.
+        if _invoice_start_invoice_id(task):
+            await cb.answer(
+                "Оплата не подтверждена. Нажмите «✅ Подтвердить оплату» в карточке "
+                "счёта — «Завершить» оплату не подтверждает.",
+                show_alert=True,
+            )
+            return
         # Перерасчёт прибыли закрывается ТОЛЬКО кнопкой согласия (recalc_agree →
         # зачисление аванса). keyboards.py убирает generic-кнопки у таких задач,
         # но устаревшая кнопка из старого сообщения досюда доходит и закрыла бы
@@ -1769,6 +1873,14 @@ async def taskcomplete_finalize(
         await cb.message.answer("Эта задача уже закрыта.")  # type: ignore[union-attr]
         await state.clear()
         return
+    # «Счёт в работу»: «⏭ Закрыть без комментария» из старого сообщения не должен
+    # закрыть задачу мимо подтверждения оплаты (тот же класс, что #856).
+    if _invoice_start_invoice_id(task):
+        await cb.message.answer(  # type: ignore[union-attr]
+            "⚠️ Это задача «Счёт в работу»: оплата ещё не подтверждена. "
+            "Нажмите «✅ Подтвердить оплату» в карточке задачи."
+        )
+        return
     # 🔴 Гард типа — см. _TASKCOMPLETE_ALLOWED_TYPES. Сюда попадает task_id из FSM, а не
     # из callback_data, поэтому устаревшая кнопка из старого сообщения может указывать на
     # ЧУЖУЮ задачу — например на оклад РП, id которого положил в тот же ключ флоу
@@ -1930,6 +2042,28 @@ async def _invoice_pp_finalize_core(
             "«✅ Исполнить»), а не обычной оплатой поставщику."
         )
         return
+    # Слово владельца 31.12.2026 (этап 2): оплата без счёта-объекта не проводится.
+    # Раньше при пустом parent_invoice_id/invoice_id задача молча закрывалась, а
+    # supplier_payment не создавался — расход терялся. Заявка на материалы
+    # (source=material_request) суммы не имеет: сначала РП шлёт счёт «📎 Счёт ГД».
+    if isinstance(payload, dict):
+        if payload.get("source") == "material_request":
+            await state.clear()
+            await cb.message.answer(  # type: ignore[union-attr]
+                "⏳ Это заявка на материалы — счёт от РП ещё не пришёл.\n"
+                "Оплата откроется, когда РП пришлёт счёт кнопкой «📎 Счёт ГД» "
+                "в карточке заявки — она заменит эту задачу."
+            )
+            return
+        _guard_parent = payload.get("parent_invoice_id") or payload.get("invoice_id")
+        if not _guard_parent or not payload.get("amount"):
+            await state.clear()
+            await cb.message.answer(  # type: ignore[union-attr]
+                "⚠️ Оплата не проведена: у задачи нет счёта-объекта или суммы — "
+                "расход без привязки потерялся бы.\n"
+                "Попросите РП отправить счёт кнопкой «📎 Счёт ГД» из карточки объекта."
+            )
+            return
     sender_id = _invoice_task_sender_id(payload)
     invoice_id, inv_num, supplier, amount = _invoice_task_details(payload)
 
@@ -2030,6 +2164,30 @@ async def _invoice_pp_finalize_core(
             except Exception:
                 log.warning(
                     "invoice_pp_finalize: row sync failed (task=%s, inv=%s)",
+                    task_id, _parent_inv_id, exc_info=True,
+                )
+
+            # Слово владельца 31.12.2026 (этап 3): сразу после оплаты —
+            # выгрузка «экспортОРГ объекты» (дата оплаты → готовность) и
+            # карточка Игорю «🔩 Материалы готовы» (свой дедуп внутри), не
+            # дожидаясь утренней синхронизации 09:00. В try/except: сбой
+            # выгрузки/детектора НЕ должен ломать финализацию оплаты.
+            try:
+                _sheets = getattr(integrations, "sheets", None)
+                if _sheets:
+                    from ..services.sheets_sync import refresh_org_export
+                    await refresh_org_export(db, _sheets)
+            except Exception:
+                log.warning(
+                    "invoice_pp_finalize: refresh_org_export failed (task=%s, inv=%s)",
+                    task_id, _parent_inv_id, exc_info=True,
+                )
+            try:
+                from ..services.instcal_readiness import check_instcal_readiness
+                await check_instcal_readiness(db, notifier, integrations)
+            except Exception:
+                log.warning(
+                    "invoice_pp_finalize: check_instcal_readiness failed (task=%s, inv=%s)",
                     task_id, _parent_inv_id, exc_info=True,
                 )
 

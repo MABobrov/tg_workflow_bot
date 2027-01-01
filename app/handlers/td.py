@@ -2390,6 +2390,7 @@ async def supplier_pay_finalize(
     # (tasks.py invoice_pp_finalize), НО без авто-списания кредит-кошелька —
     # решение user 08.07: ручной ГД-флоу пишет ТОЛЬКО расход в себестоимость.
     # Money-хендлер: сбой записи/синка НЕ должен ломать финализацию/уведомление РП.
+    sp_recorded = False
     if parent_invoice_id and isinstance(amount, (int, float)) and amount:
         try:
             sp_id = await db.create_supplier_payment(
@@ -2401,6 +2402,7 @@ async def supplier_pay_finalize(
                 task_id=int(task["id"]) if task else None,
                 created_by=u.id,
             )
+            sp_recorded = True
             try:
                 await integrations.sync_invoice_row(int(parent_invoice_id))
             except Exception:
@@ -2408,11 +2410,41 @@ async def supplier_pay_finalize(
                     "supplpay manual: sync_invoice_row failed inv=%s sp=%s",
                     parent_invoice_id, sp_id, exc_info=True,
                 )
+            # Ручная оплата не проходит через «📎 Счёт ГД» — открытые заявки
+            # на материалы по этой статье закрываем сами (слово 31.12.2026).
+            try:
+                from ..services.material_requests import close_material_requests_for_payment
+                await close_material_requests_for_payment(
+                    db, int(parent_invoice_id), material_type,
+                    actor_id=u.id,
+                    replaced_by_task_id=int(task["id"]) if task else None,
+                )
+            except Exception:
+                log.warning(
+                    "supplpay manual: close material requests failed inv=%s",
+                    parent_invoice_id, exc_info=True,
+                )
         except Exception:
             log.warning(
                 "supplpay manual: create_supplier_payment failed inv=%s",
                 parent_invoice_id, exc_info=True,
             )
+
+    if sp_recorded:
+        # Как и в авто-оплате (tasks.invoice_pp_finalize): сразу обновить
+        # «экспортОРГ объекты» и карточку Игорю «🔩 Материалы готовы».
+        try:
+            _sheets = getattr(integrations, "sheets", None)
+            if _sheets:
+                from ..services.sheets_sync import refresh_org_export
+                await refresh_org_export(db, _sheets)
+        except Exception:
+            log.warning("supplpay manual: refresh_org_export failed inv=%s", parent_invoice_id, exc_info=True)
+        try:
+            from ..services.instcal_readiness import check_instcal_readiness
+            await check_instcal_readiness(db, notifier, integrations)
+        except Exception:
+            log.warning("supplpay manual: check_instcal_readiness failed inv=%s", parent_invoice_id, exc_info=True)
 
     amount_s = f"{amount:,.0f}".replace(",", " ") if isinstance(amount, (int, float)) else "—"
     msg = (

@@ -120,6 +120,56 @@ async def order_mat_pick_project(cb: CallbackQuery, callback_data: ProjectCb, st
     await cb.answer()
     project = await db.get_project(int(callback_data.project_id))
     await state.update_data(project_id=int(project["id"]))
+
+    # Слово владельца 31.12.2026: заказ материалов без счёта объекта не принимаем —
+    # раньше оплата по такому заказу уходила без parent_invoice_id и в себестоимость
+    # не попадала. Счёт объекта обязателен; если его нет — заявки на металл и
+    # стекло создаются сами после «✅ Подтвердить оплату» счёта.
+    invoices = await db.list_invoices(
+        project_id=int(project["id"]), limit=30, only_regular=True, include_credit=True,
+    )
+    if not invoices:
+        await state.clear()
+        await cb.message.answer(  # type: ignore[union-attr]
+            "⚠️ У проекта нет счёта объекта.\n\n"
+            "Заявки на материалы создаются автоматически после кнопки "
+            "«✅ Подтвердить оплату» счёта (карточки «📦 Заявка на материалы: "
+            "Металл» и «Стекло» РП и ГД).\n"
+            "Если счёт уже есть — попробуйте позже или обновите список.",
+        )
+        return
+    from ..keyboards import invoice_select_kb
+
+    await state.set_state(OrderMaterialSG.invoice)
+    await cb.message.answer(  # type: ignore[union-attr]
+        "📦 <b>Заказ материалов</b>\n"
+        "Шаг 2/6: выберите счёт объекта — оплата поставщику ляжет в себестоимость этого счёта.",
+        reply_markup=invoice_select_kb(
+            invoices, prefix="ordermat_inv", allow_skip=False, back_callback="nav:home",
+        ),
+    )
+
+
+@router.callback_query(
+    OrderMaterialSG.invoice,
+    lambda cb: cb.data and cb.data.startswith("ordermat_inv:"),
+)
+async def order_mat_pick_invoice(cb: CallbackQuery, state: FSMContext, db: Database) -> None:
+    if not await require_role_callback(cb, db, roles=[Role.RP]):
+        return
+    await cb.answer()
+    val = (cb.data or "").split(":", 1)[1]
+    if val == "skip":
+        await cb.message.answer(  # type: ignore[union-attr]
+            "⚠️ Счёт объекта обязателен для заказа материалов — выберите счёт из списка.",
+        )
+        return
+    invoice = await db.get_invoice(int(val))
+    if not invoice:
+        await cb.message.answer("⚠️ Счёт не найден. Начните заново: «📦 Заказ материалов».")  # type: ignore[union-attr]
+        await state.clear()
+        return
+    await state.update_data(invoice_id=int(invoice["id"]))
     await state.set_state(OrderMaterialSG.material_type)
 
     kb = ReplyKeyboardBuilder()
@@ -132,6 +182,7 @@ async def order_mat_pick_project(cb: CallbackQuery, callback_data: ProjectCb, st
     kb.button(text="❌ Отмена")
     kb.adjust(3, 3, 1)
     await cb.message.answer(
+        f"Счёт объекта: <b>№{invoice.get('invoice_number') or invoice['id']}</b>\n"
         "Тип материала:",
         reply_markup=private_only_reply_markup(cb.message, kb.as_markup(resize_keyboard=True)),
     )  # type: ignore
@@ -223,12 +274,25 @@ async def order_mat_finalize(
         await cb.message.answer("Не выбран проект. Начните заново.")  # type: ignore
         await state.clear()
         return
+    invoice_id = data.get("invoice_id")
+    if not invoice_id:
+        await cb.message.answer(  # type: ignore
+            "⚠️ Не выбран счёт объекта — заказ без привязки к счёту не принимается. "
+            "Начните заново: «📦 Заказ материалов»."
+        )
+        await state.clear()
+        return
 
     material_type = data.get("material_type") or "Материал"
     supplier = data.get("supplier") or ""
     description = data.get("description") or ""
     comment = data.get("comment") or ""
     attachments = data.get("attachments") or []
+    parent_invoice = await db.get_invoice(int(invoice_id))
+    if not parent_invoice:
+        await cb.message.answer("⚠️ Счёт объекта не найден. Начните заново: «📦 Заказ материалов».")  # type: ignore
+        await state.clear()
+        return
 
     # Определяем тип задачи по типу материала
     type_map = {
@@ -261,6 +325,9 @@ async def order_mat_finalize(
             "comment": comment,
             "rp_id": u.id,
             "rp_username": u.username,
+            "invoice_id": int(parent_invoice["id"]),
+            "parent_invoice_id": int(parent_invoice["id"]),
+            "invoice_number": parent_invoice.get("invoice_number") or "",
         },
     )
 
@@ -279,6 +346,7 @@ async def order_mat_finalize(
         f"📦 <b>Заказ: {material_type}</b>\n"
         f"👤 От: {initiator}\n\n"
         f"{fmt_project_card(project, config.timezone)}\n\n"
+        f"📋 Объект: Счёт №{parent_invoice.get('invoice_number', '?')}\n"
         f"🏭 Поставщик: <b>{supplier or '—'}</b>\n"
         f"📋 Спецификация: {description}\n"
     )

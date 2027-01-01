@@ -23,6 +23,7 @@ from .middlewares.quiet_hours import QuietHoursMiddleware
 from .middlewares.update_logger import UpdateLoggingMiddleware
 from .middlewares.usage_audit import UsageAuditMiddleware
 from .services.assignment import get_work_chat_id
+from .services.auto_montazh import auto_montazh_loop
 from .services.integration_hub import IntegrationHub
 from .services.notifier import Notifier
 from .services.daily_sync import daily_sync_loop
@@ -398,6 +399,21 @@ async def main() -> None:
     daily_sync_task.add_done_callback(_task_exception_cb)
     background_tasks.append(daily_sync_task)
 
+    # Слово владельца 31.12.2026: Игорю назначение на все объекты ставить
+    # автоматически при появлении счёта в боте (in_progress/paid/credit, не дочерний,
+    # монтаж ещё не назначен), не дожидаясь ручной отправки РП.
+    auto_montazh_task: asyncio.Task = asyncio.create_task(
+        auto_montazh_loop(
+            db=db,
+            bot=bot,
+            integrations=integrations,
+            interval_seconds=30,
+        ),
+        name="auto_montazh_loop",
+    )
+    auto_montazh_task.add_done_callback(_task_exception_cb)
+    background_tasks.append(auto_montazh_task)
+
     # Сторож полу-состояний счёта (аудит №28, owner 14.11): раз в 6 часов —
     # сведение ended+низкая стадия (безопасно, с audit) и уведомление ГД
     # (1/сутки) по stage=invoice_end без статуса ended/closing.
@@ -488,6 +504,7 @@ async def main() -> None:
         or virtual_manager is not None
         or bool(config.amocrm_leads_webhook_secret)
         or bool(config.kp_webhook_secret)
+        or bool(config.montazh_pdf_webhook_secret)
     )
     if _webapp_enabled:
         async def _handle_sheets_webhook(request: web.Request) -> web.Response:
@@ -575,7 +592,7 @@ async def main() -> None:
                     {"status": "error", "detail": str(exc)}, status=500
                 )
 
-        webapp = web.Application()
+        webapp = web.Application(client_max_size=25 * 1024 * 1024)
         if config.sheets_webhook_secret:
             webapp.router.add_post("/webhooks/sheets", _handle_sheets_webhook)
         webapp.router.add_get("/health", _health)
@@ -643,6 +660,19 @@ async def main() -> None:
                 )
             webapp.router.add_post("/webhooks/kp", _handle_kp_webhook)
             log.info("KP webhook registered at /webhooks/kp")
+
+        if config.montazh_pdf_webhook_secret:
+            from .handlers.montazh_pdf_webhook import handle_montazh_pdf_webhook
+            _montazh_pdf_secret = config.montazh_pdf_webhook_secret
+            async def _handle_montazh_pdf_webhook(request: web.Request) -> web.Response:
+                return await handle_montazh_pdf_webhook(
+                    request,
+                    secret=_montazh_pdf_secret,
+                    db=db,
+                    bot=bot,
+                )
+            webapp.router.add_post("/webhooks/montazh-pdf", _handle_montazh_pdf_webhook)
+            log.info("Montazh PDF webhook registered at /webhooks/montazh-pdf")
 
         webhook_runner = web.AppRunner(webapp)
         await webhook_runner.setup()

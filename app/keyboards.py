@@ -884,6 +884,18 @@ def task_actions_kb(
             b.button(text="❌ Отклонить", callback_data=f"cw_gd_no:{tid}")
             b.adjust(1)
             return b.as_markup()
+        # Заявка на материалы (owner 31.12.2026, source=material_request): у ГД
+        # карточка-напоминание «оплатить металл/стекло» — оплачивать пока нечего,
+        # счёт от РП («📎 Счёт ГД») заменит эту задачу. Кнопок оплаты нет, чтобы
+        # нельзя было закрыть заявку мимо счёта; снять можно.
+        if isinstance(_cpr, dict) and _cpr.get("source") == "material_request":
+            b = InlineKeyboardBuilder()
+            b.button(
+                text="🚫 Снять заявку",
+                callback_data=TaskCb(task_id=tid, action="cancel").pack(),
+            )
+            b.adjust(1)
+            return b.as_markup()
 
     # Перерасчёт прибыли → аванс (ТЗ 02.07): recalc_confirm закрывается ТОЛЬКО
     # кнопкой «✅ С перерасчётом согласен» (recalc_agree → зачисление аванса |CN|
@@ -970,6 +982,32 @@ def task_actions_kb(
         b.button(text="🚫 Снять напоминание", callback_data=TaskCb(task_id=tid, action="cancel").pack())
         b.adjust(1)
         return b.as_markup()
+
+    # «Счёт в работу» (ЛК сотрудника сайта / менеджер → ГД): у задачи ровно одно
+    # действие — подтвердить оплату (invstart_confirm: счёт → IN_PROGRESS, задача →
+    # DONE). Generic-«Завершить» закрывала её МИМО оплаты (случай #856, 31.12.2026:
+    # нажали «Завершить», счёт остался pending), поэтому кнопка ОДНА: до взятия —
+    # «Взять в работу», после — «Подтвердить оплату».
+    if ttype == TaskType.GD_TASK and status in {TaskStatus.OPEN, TaskStatus.IN_PROGRESS}:
+        _ist = try_json_loads(task.get("payload_json"))
+        if isinstance(_ist, dict) and str(_ist.get("source") or "") in {
+            "site_invoice_start", "manager_invoice_start",
+        }:
+            _ist_inv = _ist.get("invoice_id")
+            if _ist_inv:
+                b = InlineKeyboardBuilder()
+                if status == TaskStatus.OPEN:
+                    b.button(
+                        text="⏳ Взять в работу",
+                        callback_data=TaskCb(task_id=tid, action="take").pack(),
+                    )
+                else:
+                    b.button(
+                        text="✅ Подтвердить оплату",
+                        callback_data=f"invstart_confirm:{int(_ist_inv)}",
+                    )
+                b.adjust(1)
+                return b.as_markup()
 
     # Менеджер (ТЗ 23.06): единая кнопка = принять + взять в работу +
     # уведомить постановщика за один тап (action=accept_take). Прочие роли —
