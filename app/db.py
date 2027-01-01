@@ -884,6 +884,13 @@ class Database:
             # «Материалы готовы» помечается «✅ Выполнено» и теряет кнопки —
             # поэтому запоминаем, где она лежит (JSON «chat_id:message_id»).
             ("invoices", "readiness_card_msg", "TEXT"),
+            # --- Слово владельца 31.12.2026: автозаполнение «Орг.Объектов» ---
+            # Серия/цвет профиля, тип стекла и площадь приходят с сайта через
+            # Invoices EU–EX и формулу-мост «Импорт ОП» CH–CK, затем уходят
+            # в «экспортОРГ объекты» AE–AH.
+            ("invoices", "profile_series", "TEXT"),          # серия профиля
+            ("invoices", "profile_color", "TEXT"),           # цвет профиля
+            ("invoices", "glass_type", "TEXT"),              # тип стекла
             # Метка монт. группы 2 (Наёмники) хранится в переназначенном edo_task_id
             # (уже есть в CREATE TABLE) — отдельный столбец montazh_group не заводим.
             ("users", "zp_init_done", "INTEGER DEFAULT 0"),
@@ -6344,6 +6351,10 @@ class Database:
             "profit_calc_op",
             "zp_manager_hold",
             "cost_diff_calc_fact",
+            "profile_series",
+            "profile_color",
+            "glass_type",
+            "area_m2",
             "op_row_index",
         }
 

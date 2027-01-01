@@ -387,6 +387,13 @@ INVOICES_HEADER = [
     #   ⚠️ Строго ПОСЛЕДНЯЯ: индексы cells[...] числовые, вставка в середину
     #   сдвинула бы весь модуль.
     "Ожидает оплаты",         # 149 (ET) — pending_cost_total (поданные, не оплаченные)
+    # — Расчётные данные из ЛК сотрудника (сайт → Invoices EU–EX → «Импорт ОП»
+    #   формулой по номеру счёта), слово владельца 01.01.2027. Индексы 150–153
+    #   (EU–EX) добавлены в конец, чтобы полная перезапись Invoices их не стирала.
+    "Серия профиля",          # 150 (EU) — profile_series
+    "Цвет профиля",           # 151 (EV) — profile_color
+    "Тип стекла",             # 152 (EW) — glass_type
+    "Площадь м²",             # 153 (EX) — area_m2
 ]
 
 # Column indices the bot NEVER overwrites (manual-only + formula)
@@ -1749,6 +1756,12 @@ class GoogleSheetsService:
             except (ValueError, TypeError):
                 pass
 
+        # EU–EX (150–153): расчётные данные из ЛК для «Орг.Объектов»
+        cells[150] = str(invoice.get("profile_series") or "")
+        cells[151] = str(invoice.get("profile_color") or "")
+        cells[152] = str(invoice.get("glass_type") or "")
+        cells[153] = invoice.get("area_m2") if invoice.get("area_m2") not in (None, "") else ""
+
         return cells
 
     def _invoice_batch_ranges(self, row: int, cells: dict[int, Any]) -> list[dict[str, Any]]:
@@ -2144,6 +2157,15 @@ class GoogleSheetsService:
         # ЛДСП, ГКЛ) — отдельной парой «счёт / дата оплаты», как металл и стекло
         "Счёт доп.мат",              # AA — Σ оплат с material_type = extra_mat
         "Дата опл. доп.мат",         # AB — payment_date первого платежа extra_mat
+        # Слово владельца 31.12.2026: расчётные данные из ЛК сотрудника
+        # (сайт → Invoices EU–EX → формула-мост «Импорт ОП» CH–CK → бот)
+        # для «Орг.Объектов» владельца.
+        "Сроки (дн)",                # AC — deadline_days
+        "Дата оконч. сроков",        # AD — deadline_end_date
+        "Серия профиля",             # AE — profile_series
+        "Цвет профиля",              # AF — profile_color
+        "Тип стекла",                # AG — glass_type
+        "Площадь м²",                # AH — area_m2
     ]
 
     async def upsert_org_export(self, rows: list[list[Any]]) -> int:
@@ -2481,6 +2503,13 @@ class GoogleSheetsService:
         # Ручной ввод owner (2026-06-22) → лист Invoices CN/CO. Чистый перенос.
         83: "zp_manager_hold",           # CF: Удержать из ЗП менеджера
         84: "cost_diff_calc_fact",       # CG: Разница себестоимости расч/факт
+        # Слово владельца 01.01.2027: сайт пишет расчётные данные для «Орг.Объектов»
+        # только в лист Invoices (EU–EX), а в «Импорт ОП» их тянет формула-мост
+        # из Invoices по номеру счёта. Свободные столбцы «Импорт ОП» CH–CK.
+        85: "profile_series",            # CH: Серия профиля
+        86: "profile_color",             # CI: Цвет профиля
+        87: "glass_type",                # CJ: Тип стекла
+        88: "area_m2",                   # CK: Площадь м²
         # 51, 52 removed (2026-04-21): BA/BB in Импорт ОП are operator-entered
         # manually, bot should not copy them. Use cost_card.margin (BL) instead.
         # idx 60/62/63/64 (BI/BK/BL/BM, «Оперативная прибыль компании») — НЕ маплим
@@ -2667,6 +2696,7 @@ class GoogleSheetsService:
             "rentability_fact_op",  # W: Рент-ть факт ('0%' → 0.0)
             "zp_manager_hold",
             "cost_diff_calc_fact",
+            "area_m2",
         }
     )
     _OP_DATE_FIELDS = frozenset(

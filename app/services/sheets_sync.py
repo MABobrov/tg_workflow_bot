@@ -571,6 +571,12 @@ async def _export_org_objects(
             days_label,
             extra_sum or "",
             extra_date,
+            int(invoice.get("deadline_days") or 0) or "",
+            _fmt_date(invoice.get("deadline_end_date")),
+            str(invoice.get("profile_series") or ""),
+            str(invoice.get("profile_color") or ""),
+            str(invoice.get("glass_type") or ""),
+            float(invoice.get("area_m2") or 0) or "",
         ])
 
     return await sheets.upsert_org_export(rows)

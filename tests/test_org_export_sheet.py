@@ -12,6 +12,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.db import Database
+from app.integrations.sheets import INVOICES_HEADER, GoogleSheetsService, SheetsConfig
 from app.services.sheets_sync import _export_org_objects, refresh_org_export
 
 MGR_TG_ID = 700_333
@@ -205,3 +206,56 @@ def test_refresh_org_export_never_wipes_sheet_on_empty_db(tmp_path) -> None:
         finally:
             await db.close()
     asyncio.run(scenario())
+
+
+def test_invoices_eu_ex_and_op_bridge_columns() -> None:
+    """Слово владельца 01.01.2027: расчётные данные ЛК пишутся в Invoices EU–EX,
+    «Импорт ОП» читает их из CH–CK (формула-мост по номеру счёта)."""
+    header = INVOICES_HEADER
+    assert len(header) == 154, len(header)
+    assert header[150] == "Серия профиля"
+    assert header[151] == "Цвет профиля"
+    assert header[152] == "Тип стекла"
+    assert header[153] == "Площадь м²"
+
+    svc = GoogleSheetsService(
+        SheetsConfig(
+            enabled=False,
+            spreadsheet_id="test-sheet",
+            projects_tab="Projects",
+            tasks_tab="Tasks",
+        )
+    )
+    cells = svc._invoice_cells(
+        {
+            "invoice_number": "261231-1САБ",
+            "profile_series": "OFFICE Standart",
+            "profile_color": "RAL 9006",
+            "glass_type": "5мм Сырое",
+            "area_m2": 12.5,
+        },
+        "САБ", None, row=2, is_new=True,
+    )
+    assert cells[150] == "OFFICE Standart", cells[150]
+    assert cells[151] == "RAL 9006", cells[151]
+    assert cells[152] == "5мм Сырое", cells[152]
+    assert cells[153] == 12.5, cells[153]
+
+    letters = GoogleSheetsService.op_column_letters()
+    assert letters["profile_series"] == "CH", letters["profile_series"]
+    assert letters["profile_color"] == "CI", letters["profile_color"]
+    assert letters["glass_type"] == "CJ", letters["glass_type"]
+    assert letters["area_m2"] == "CK", letters["area_m2"]
+
+    row = [""] * 89
+    row[4] = "261231-1САБ"
+    row[85] = "OFFICE Standart"
+    row[86] = "RAL 9006"
+    row[87] = "5мм Сырое"
+    row[88] = "12.5"
+    parsed = svc._parse_op_row(row)
+    assert parsed is not None
+    assert parsed["profile_series"] == "OFFICE Standart", parsed
+    assert parsed["profile_color"] == "RAL 9006", parsed
+    assert parsed["glass_type"] == "5мм Сырое", parsed
+    assert abs(float(parsed["area_m2"]) - 12.5) < 0.01, parsed
