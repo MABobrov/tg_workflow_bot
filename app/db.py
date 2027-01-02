@@ -4768,37 +4768,40 @@ class Database:
     async def get_gd_inwork_extra_stats(self, gd_user_id: int) -> dict[str, int]:
         """Доп. статистика 2-го столбца блока «Счета в работе» ГД-карточки.
 
-        - paid_today_inv: invoice_payment-задачи, завершённые сегодня (МСК).
-        - paid_today_sup: записи supplier_payments, созданные сегодня (МСК).
+        - paid_today_inv: invoice_payment-задачи, НАЗНАЧЕННЫЕ ГД (assigned_to),
+          завершённые сегодня (МСК) — «опл.» в строке «Счета на оплату»
+          (owner 02.01.2027: только задачи ГД, а не все исполнители).
         - inv_year: б/н счета (parent, не rejected), созданные в текущем году.
         - credit_year: кредитные счета (parent, не rejected) за текущий год.
-        - unread_msgs: непрочитанные incoming сообщения у ГД.
+        - acc_tasks: открытые задачи от бухгалтерии (users.role содержит
+          accounting), назначенные ГД, статусы open/in_progress/pending.
+        - acc_msgs: непрочитанные входящие сообщения канала «Бухгалтерия» у ГД.
+        - unread_msgs: непрочитанные incoming сообщения у ГД (все каналы).
         Каждый счётчик устойчив к сбою (per-query try/except → дефолт 0).
         """
         from zoneinfo import ZoneInfo
         _now = datetime.now(ZoneInfo("Europe/Moscow"))
-        today = _now.date().isoformat()
+        # Граница суток по МСК в UTC-виде: updated_at хранится как ISO с +00:00,
+        # date() в SQLite режет по UTC и в 00:00-03:00 МСК считал бы «вчера».
+        today_start_utc = (
+            _now.replace(hour=0, minute=0, second=0, microsecond=0)
+            .astimezone(timezone.utc)
+            .strftime("%Y-%m-%dT%H:%M:%S")
+        )
         year = str(_now.year)
         out = {
-            "paid_today_inv": 0, "paid_today_sup": 0,
+            "paid_today_inv": 0,
             "inv_year": 0, "credit_year": 0, "unread_msgs": 0,
+            "acc_tasks": 0, "acc_msgs": 0,
         }
         try:
             cur = await self.conn.execute(
                 "SELECT COUNT(*) FROM tasks "
                 "WHERE type = 'invoice_payment' AND status = 'done' "
-                "AND date(updated_at) = ?",
-                (today,),
+                "AND assigned_to = ? AND updated_at >= ?",
+                (gd_user_id, today_start_utc),
             )
             out["paid_today_inv"] = int((await cur.fetchone())[0] or 0)
-        except Exception:
-            pass
-        try:
-            cur = await self.conn.execute(
-                "SELECT COUNT(*) FROM supplier_payments WHERE date(created_at) = ?",
-                (today,),
-            )
-            out["paid_today_sup"] = int((await cur.fetchone())[0] or 0)
         except Exception:
             pass
         try:
@@ -4833,6 +4836,29 @@ class Database:
                 (gd_user_id,),
             )
             out["unread_msgs"] = int((await cur.fetchone())[0] or 0)
+        except Exception:
+            pass
+        try:
+            cur = await self.conn.execute(
+                "SELECT COUNT(*) FROM tasks "
+                "WHERE assigned_to = ? "
+                "AND status IN ('open', 'in_progress', 'pending') "
+                "AND created_by IN ("
+                "SELECT telegram_id FROM users "
+                "WHERE ',' || COALESCE(role, '') || ',' LIKE '%,accounting,%')",
+                (gd_user_id,),
+            )
+            out["acc_tasks"] = int((await cur.fetchone())[0] or 0)
+        except Exception:
+            pass
+        try:
+            cur = await self.conn.execute(
+                "SELECT COUNT(*) FROM chat_messages "
+                "WHERE receiver_id = ? AND channel = 'accounting' "
+                "AND direction = 'incoming' AND is_read = 0",
+                (gd_user_id,),
+            )
+            out["acc_msgs"] = int((await cur.fetchone())[0] or 0)
         except Exception:
             pass
         return out

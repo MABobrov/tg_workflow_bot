@@ -2215,50 +2215,56 @@ def _format_gd_inwork_section(
     *,
     inv_pay: int,
     paid_today_inv: int,
-    suppl_pay: int,
-    paid_today_sup: int,
     in_progress: int,
     inv_year: int,
     credit_count: int,
     credit_year: int,
-    total: int,
+    acc_tasks: int,
+    acc_msgs: int,
     unread_msgs: int,
 ) -> str:
-    """Кастомная секция «Счета в работе» ГД-карточки с 2-м столбцом статистики.
+    """Секция «Счета в работе» ГД-карточки с 2-м столбцом статистики.
 
-    Столбец 1 = текущее число; столбец 2 = «оплачено за день» (строки 1-2,
-    подпись /день) и «счетов с начала года» (строки 3-4, подпись /год). Под
-    разделителем — строка «Входящие сообщения» (непрочитанные incoming у ГД).
+    «Счета на оплату»: столбец 1 = сколько счетов надо оплатить (открытые
+    invoice_payment, назначенные ГД), столбец 2 = сколько оплачено сегодня
+    (подпись «опл.»; утром в 9:00 сводка обновляет число).
+    «Бухгалтерия»: столбец 1 = открытые задачи от бухгалтерии для ГД,
+    столбец 2 = непрочитанные входящие сообщения канала «Бухгалтерия».
+    «В работе» и «Кредит» — текущее число и созданные с начала года (/год).
+    Под разделителем — строка «Входящие сообщения» (непрочитанные incoming у ГД).
     format_card_section 2-колоночный, поэтому рендер ручной (как
-    _build_gd_balance_section). User-спека 28.05.
+    _build_gd_balance_section). User-спека 28.05; правка 02.01.2027 (owner):
+    строка «Оплата поставщику» (дубль кнопки) и «Итого» убраны, добавлена
+    строка «Бухгалтерия», у «Счета на оплату» счётчики только по задачам ГД.
     """
     HEAVY = "━"
     INDENT = "   "
-    # Стандарт width=32 (owner 15.11): правый край всех строк — 32 колонки,
+    # Стандарт width=32 (owner 15.11): правый край строк — 32-33 колонки,
     # ничего не переносится на вторую строку. W_LABEL=17 — по самой длинной
-    # подписи «Оплата поставщику» (17): строка = 3+17+2+2+c2w+1+5 ≤ 32.
+    # подписи «Счета на оплату» (15) с запасом. Подписи «опл.» и «сообщ.» —
+    # короткие (owner 02.01.2027), «сообщ.» даёт 35 колонок.
     W = 32
     W_LABEL = 17
     # Правый край столбца 2 выровнен по самому широкому значению (мин. 2), чтобы
-    # единицы и подписи /день//год стояли в колонку (user 28.05).
-    _c2w = max(2, len(str(paid_today_inv)), len(str(paid_today_sup)),
-               len(str(inv_year)), len(str(credit_year)))
+    # единицы и подписи стояли в колонку (user 28.05).
+    _c2w = max(2, len(str(paid_today_inv)),
+               len(str(inv_year)), len(str(credit_year)),
+               len(str(acc_tasks)), len(str(acc_msgs)))
 
     def _row(label: str, c1: int, c2: int, suffix: str) -> str:
         return f"{INDENT}{label:<{W_LABEL}}{c1:>2}  · {c2:>{_c2w}} {suffix}"
 
     rows = [
-        _row("Счета на оплату", inv_pay, paid_today_inv, "/день"),
-        _row("Оплата поставщику", suppl_pay, paid_today_sup, "/день"),
+        _row("Счета на оплату", inv_pay, paid_today_inv, "опл."),
         _row("В работе", in_progress, inv_year, "/год"),
         _row("Кредит", credit_count, credit_year, "/год"),
+        _row("Бухгалтерия", acc_tasks, acc_msgs, "сообщ."),
     ]
     title = "Счета в работе"
     header = f"<b>📋  {title}</b>"
     sep = INDENT + HEAVY * max(3, W - len(INDENT))
-    itogo_row = f"{INDENT}{'Итого':<{W_LABEL}}{total:>12}"
     msg_row = f"{INDENT}{'Входящие сообщения':<{W_LABEL}}{unread_msgs:>12}"
-    body = "\n".join([*rows, itogo_row, sep, msg_row])
+    body = "\n".join([*rows, sep, msg_row])
     return f"{header}\n<pre>{body}</pre>"
 
 
@@ -2801,14 +2807,15 @@ async def build_gd_sync_card_text(
         s = {"invoices_by_status": {}, "tasks_open": {}, "total_debt": 0}
         _degraded.append("сводка дня")
     in_progress = s["invoices_by_status"].get("in_progress", 0)
-    tasks_open = s["tasks_open"]
-    inv_pay = tasks_open.get("invoice_payment", 0)
+    # «Счета на оплату» = открытые invoice_payment, назначенные ГД (то же, что
+    # бейдж кнопки «Счета на Оплату»); owner 02.01.2027: старые задачи других
+    # исполнителей и заявки кредит-кошелька в счёт не идут.
     try:
-        suppl_pay = await db.count_gd_supplier_pay_tasks(user_id)
+        inv_pay = await db.count_gd_invoice_tasks(user_id)
     except Exception:
-        _log.warning("gd_sync_card: supplier pay count failed", exc_info=True)
-        suppl_pay = 0
-        _degraded.append("платежи поставщикам")
+        _log.warning("gd_sync_card: gd invoice_payment count failed", exc_info=True)
+        inv_pay = 0
+        _degraded.append("счета на оплату")
     total_debt_bn = float(s["total_debt"] or 0)
 
     try:
@@ -2816,8 +2823,9 @@ async def build_gd_sync_card_text(
     except Exception:
         _log.warning("gd_sync_card: inwork extra stats failed", exc_info=True)
         _xstats = {
-            "paid_today_inv": 0, "paid_today_sup": 0,
+            "paid_today_inv": 0,
             "inv_year": 0, "credit_year": 0, "unread_msgs": 0,
+            "acc_tasks": 0, "acc_msgs": 0,
         }
         _degraded.append("«В работе»")
 
@@ -2902,20 +2910,18 @@ async def build_gd_sync_card_text(
         sign = "−" if v < 0 else ""
         return f"{sign}{abs(v)}k"
 
-    in_progress_total = in_progress + _credit_visible_count
     sections: list[str] = []
 
     sections.append(
         _format_gd_inwork_section(
             inv_pay=inv_pay,
             paid_today_inv=_xstats["paid_today_inv"],
-            suppl_pay=suppl_pay,
-            paid_today_sup=_xstats["paid_today_sup"],
             in_progress=in_progress,
             inv_year=_xstats["inv_year"],
             credit_count=_credit_visible_count,
             credit_year=_xstats["credit_year"],
-            total=in_progress_total,
+            acc_tasks=_xstats["acc_tasks"],
+            acc_msgs=_xstats["acc_msgs"],
             unread_msgs=_xstats["unread_msgs"],
         )
     )
