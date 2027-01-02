@@ -2935,7 +2935,7 @@ async def build_gd_sync_card_text(
     # цвет незанятых клеток сделать чёрным — как у РП).
     try:
         from .rp_start_card import _matrix as _rp_matrix
-        sections.append(await _rp_matrix(db, show_legend=False, empty="⬛"))
+        sections.append(await _rp_matrix(db, show_legend=False, empty="⬛", width=43))  # правый край ГД-карточки (Баланс/Долги = 43)
     except Exception:
         _log.warning("gd_sync_card: matrix block failed", exc_info=True)
         sections.append(format_card_section(

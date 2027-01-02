@@ -46,7 +46,10 @@ def test_matrix_separator_before_credit_group(monkeypatch):
     assert lines[i_kr - 1] == "━" * 14
     i_bn = lines.index("◎ Б/Н")
     assert lines[i_bn - 1] != "━" * 14
-    assert lines[[i for i, x in enumerate(lines) if x.startswith("Итого: 2")][0] - 1] == "━" * 14
+    # после Итого черты нет (owner 02.01.2027 — оставлена одна черта, перед Кред.)
+    i_it = [i for i, x in enumerate(lines) if x.startswith("Итого: 2")][0]
+    assert lines[i_it - 1] != "━" * 14
+    assert lines.count("━" * 14) == 1
 
 
 def test_matrix_no_credit_no_separator_before_absent_group(monkeypatch):
@@ -63,4 +66,28 @@ def test_matrix_no_credit_no_separator_before_absent_group(monkeypatch):
     txt = asyncio.run(rsc._matrix(object(), show_legend=False))
     lines = txt.splitlines()
     assert "◎ Кред." not in lines
-    assert lines.count("━" * 14) == 1
+    assert lines.count("━" * 14) == 0
+
+
+def test_matrix_gd_width_43_icons_at_right_edge(monkeypatch):
+    import asyncio
+    import app.rp_start_card as rsc
+
+    bn = _inv("Москва, Краснопресненская наб. 12")
+    bn.update(id=1, status="in_progress")
+    kr = _inv("г. Химки, Новокуркинское ш., 1")
+    kr.update(id=2, status="credit")
+
+    async def fake_load(db):
+        return [kr, bn], {}, set()
+
+    monkeypatch.setattr(rsc, "_load", fake_load)
+    txt = asyncio.run(rsc._matrix(object(), show_legend=False, empty="⬛", width=43))
+    lines = txt.splitlines()
+    head = lines[1].replace("<pre>", "")
+    assert head.startswith(" " * 20 + "🔩")
+    assert vw(head) == 43
+    row_bn = [x for x in lines if x.startswith("Красноп…")][0]
+    row_kr = [x for x in lines if x.startswith("Химки")][0]
+    assert vw(row_bn) == 43 and row_bn.startswith("Красноп… ")
+    assert vw(row_kr) == 43 and row_kr.startswith("Химки    ")
