@@ -293,8 +293,6 @@ async def _matrix(db, col_sep=1, name_w=8, show_legend=True, empty="⬛", width=
     for label, rows in (("Б/Н", bn), ("Кред.", kr)):
         if not rows:
             continue
-        if label == "Кред.":
-            body.append("━" * 14)  # черта перед подгруппой Кред. (owner 02.01.2027)
         body.append(f"◎ {label}")
         body.extend(_data_rows(rows, ordered, zp_open, col_sep, name_w, empty, gap))
 

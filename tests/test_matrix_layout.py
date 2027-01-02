@@ -27,7 +27,7 @@ def test_matrix_row_address_left_icons_right_edge_32():
     assert vw(head) == 32
 
 
-def test_matrix_separator_before_credit_group(monkeypatch):
+def test_matrix_no_separator_lines(monkeypatch):
     import asyncio
     import app.rp_start_card as rsc
 
@@ -42,14 +42,11 @@ def test_matrix_separator_before_credit_group(monkeypatch):
     monkeypatch.setattr(rsc, "_load", fake_load)
     txt = asyncio.run(rsc._matrix(object(), show_legend=False))
     lines = txt.splitlines()
-    i_kr = lines.index("◎ Кред.")
-    assert lines[i_kr - 1] == "━" * 14
-    i_bn = lines.index("◎ Б/Н")
-    assert lines[i_bn - 1] != "━" * 14
-    # после Итого черты нет (owner 02.01.2027 — оставлена одна черта, перед Кред.)
+    # черты в матрице нет вообще (owner 02.01.2027 — «убери вообще»)
+    assert not any("━" in x for x in lines)
+    assert lines[lines.index("◎ Кред.") - 1].startswith("Красноп…")
     i_it = [i for i, x in enumerate(lines) if x.startswith("Итого: 2")][0]
-    assert lines[i_it - 1] != "━" * 14
-    assert lines.count("━" * 14) == 1
+    assert lines[i_it - 1].startswith("Химки")
 
 
 def test_matrix_no_credit_no_separator_before_absent_group(monkeypatch):
