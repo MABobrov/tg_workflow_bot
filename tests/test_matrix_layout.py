@@ -1,0 +1,27 @@
+# -*- coding: utf-8 -*-
+"""«Этапы работы»: адрес слева, значки справа; правило адреса (owner 02.01.2027)."""
+from app.rp_start_card import _addr_cell, _data_rows, vw
+
+
+def _inv(addr):
+    return {
+        "id": 1, "object_address": addr, "assigned_to": 0, "edo_task_id": None,
+        "zp_installer_status": "", "cost_metal": 0, "cost_glass": 0,
+        "cost_loaders": 0, "cost_logistics": 0, "cost_extra_mat": 0,
+        "cost_extra_svc": 0,
+    }
+
+
+def test_addr_cell_moscow_without_g_prefix_gives_street():
+    assert _addr_cell("Москва. Ленинский пр-т,38А/1.корп.В", 8) == "Ленинск…"
+    assert _addr_cell("Москва, Краснопресненская наб. 12", 8) == "Красноп…"
+    assert _addr_cell("Москва, Поселок Газопровод, 101к10", 8) == "Поселок…"
+    assert _addr_cell("г. Химки, Новокуркинское ш., 1 ТЦ Парус", 8) == "Химки"
+
+
+def test_matrix_row_address_left_icons_right_edge_32():
+    line = _data_rows([_inv("Москва, Краснопресненская наб. 12")], {}, set(), 1, 8, "⬛")[0]
+    assert line.startswith("Красноп… ")
+    assert vw(line) == 32
+    head = " " * 9 + " ".join(["🔩", "🔷", "💪", "🚚", "🧱", "🧾", "👷", "💰"])
+    assert vw(head) == 32

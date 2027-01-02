@@ -149,6 +149,7 @@ def _addr_cell(addr, width):
     Москва → улица сокращённо, как было (_street). НЕ Москва → название ГОРОДА:
     по иногородним объектам важнее видеть город, чем улицу. Адрес без города
     («Красногорский бул. 4») — прежнее поведение, улицей.
+    Ведущая «Москва,»/«Москва.» без «г.» — тот же город Москва (owner 02.01.2027).
     ⚠️ Отдельная функция, а НЕ правка _street: _street общий с другими карточками
     (keyboards.py, utils.py) — их вид не трогаем.
     """
@@ -157,6 +158,17 @@ def _addr_cell(addr, width):
     city = m.group(1) if m else ""
     if city and city.lower() != "москва":
         return _clip_addr(city, width) or "?"
+    # «Москва, …» / «Москва. …» без «г.» (owner 02.01.2027: правило не
+    # выполнялось — _CITY_RE требует «г», _street резал по первой запятой и
+    # отдавал «Москва»). Снимаем ведущую Москву — остаётся улица.
+    if m:
+        rest = a[m.end():].lstrip(" .,")
+        if rest:
+            a = rest
+    else:
+        _msk = re.match(r'^[Мм]осква[.,\s]+', a)
+        if _msk and a[_msk.end():].strip():
+            a = a[_msk.end():].strip()
     return _clip_addr(_street(a, len(a) + 1), width) or "?"
 
 
@@ -220,7 +232,8 @@ def _zp_mont(zp_status, has_open_task, empty="⬛"):
 
 def _data_rows(inv_rows, ordered, zp_open, col_sep, name_w, empty="⬛"):
     """Строки данных. Зазор имя→1й столбец = col_sep (как между колонками).
-    Каждая ячейка = ровно 2 виз.колонки → шапка и ряды совпадают идеально."""
+    Каждая ячейка = ровно 2 виз.колонки → шапка и ряды совпадают идеально.
+    Адрес — от левого края без INDENT (owner 02.01.2027), значки — к правому."""
     sep = " " * col_sep
     lines = []
     for inv in inv_rows:
@@ -232,7 +245,7 @@ def _data_rows(inv_rows, ordered, zp_open, col_sep, name_w, empty="⬛"):
             + [_zp_mont(inv.get("zp_installer_status"),
                         int(inv["id"]) in zp_open, empty=empty)]
         )
-        lines.append(INDENT + f"{st:<{name_w}}" + sep + sep.join(cells))
+        lines.append(f"{st:<{name_w}}" + sep + sep.join(cells))
     return lines
 
 
@@ -247,13 +260,14 @@ def _legend():
     ]
 
 
-async def _matrix(db, col_sep=1, name_w=7, show_legend=True, empty="⬛"):
+async def _matrix(db, col_sep=1, name_w=8, show_legend=True, empty="⬛"):
     """Матрица «В работе»: ОДИН <pre>-блок (канон, как «Лиды»).
 
     Б/Н (in_progress) и Кред. (credit) — подгруппы строкой-маркером ◎ ВНУТРИ
     одного <pre> (Telegram не рисует <b> внутри <pre>, поэтому иерархия — маркером,
     а не жирным). Шапка эмодзи-столбцов — один раз сверху; все ряды выровнены под неё.
-    Ширина поджата под телефон РП (col_sep 3→1, name_w 8→7) — ряды не переносятся."""
+    Вёрстка (owner 02.01.2027): колонка адреса — от левого края (без INDENT),
+    значки — к правому: адрес 8 + зазор 1 + 8 значков по 2 = правый край 32."""
     inv_rows, ordered, zp_open = await _load(db)
     bn = [r for r in inv_rows if (r.get("status") or "") == "in_progress"]
     kr = [r for r in inv_rows if (r.get("status") or "") == "credit"]
@@ -265,17 +279,17 @@ async def _matrix(db, col_sep=1, name_w=7, show_legend=True, empty="⬛"):
 
     sep = " " * col_sep
     header_emojis = [e for _, e, _, _ in CATS] + [MONT_ICON, ZP_MONT_ICON]
-    head = INDENT + (" " * name_w) + sep + sep.join(header_emojis)
+    head = (" " * (name_w + col_sep)) + sep.join(header_emojis)
 
     body = [head]
     for label, rows in (("Б/Н", bn), ("Кред.", kr)):
         if not rows:
             continue
-        body.append(f"{INDENT}◎ {label}")
+        body.append(f"◎ {label}")
         body.extend(_data_rows(rows, ordered, zp_open, col_sep, name_w, empty))
 
-    body.append(INDENT + "━" * 14)  # единая длина: половина карточки
-    body.append(f"{INDENT}Итого: {len(inv_rows)}")
+    body.append("━" * 14)  # единая длина: половина карточки
+    body.append(f"Итого: {len(inv_rows)}")
     return title + "\n<pre>" + "\n".join(body) + "</pre>" + _leg
 
 
