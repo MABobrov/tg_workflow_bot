@@ -21,6 +21,16 @@ def test_addr_cell_keeps_full_street_for_gd_width():
     assert _addr_cell("г. Москва, 3-ий проезд Перово поля 8с10", 28) == "3-ий проезд Перово поля"
 
 
+def test_card_addr_moscow_with_dot_keeps_street():
+    """«Москва. Ленинский пр-т…» (счёт 261224-2САБ): точка — разделитель города."""
+    from app.utils import card_addr
+
+    assert card_addr("Москва. Ленинский пр-т,38А/1.корп.В") == "Ленинский пр-т"
+    assert card_addr("г. Москва, Огородный проезд 16/1 к3") == "Огородный проезд"
+    assert card_addr("Москва, Поселок Газопровод, 101к10") == "Поселок Газопровод"
+    assert card_addr("г. Подольск ул. Поливановская 9к1") == "Подольск"
+
+
 def test_addr_cell_ellipsis_on_word_boundary():
     assert _addr_cell("г. Москва, Огородный проезд 16/1", 12) == "Огородный…"
     clipped = _addr_cell("г. Москва, Оченьдлинноеназваниеулицы 5", 14)

@@ -22,6 +22,35 @@ NEW_OBJECT_TAKE_PREFIX = "instwork:take:"
 NEW_OBJECT_TAKEN_PREFIX = "instwork:taken:"
 
 
+# Ширина карточки 32 (owner 15.11), строка режется на width-1 = 31 знаке:
+# «   Менеджер: » занимает 13, на значение остаётся 18.
+_MANAGER_VALUE_LIMIT = 18
+
+
+def _short_manager_label(label: str, limit: int = _MANAGER_VALUE_LIMIT) -> str:
+    """«Имя (@ник)» из get_initiator_label → значение строки «Менеджер: …».
+
+    Ник срезается первым («ИнфоПерегородки (@Crimskiy)» → «ИнфоПерегородки»);
+    если имя всё равно длиннее лимита — первое слово.
+    """
+    s = (label or "").strip()
+    if not s:
+        return ""
+    name = s.split(" (", 1)[0].strip() or s
+    if len(name) <= limit:
+        return name
+    first = name.split()[0]
+    return first if len(first) <= limit else first[: limit - 1] + "…"
+
+
+def _is_sab_invoice(inv: dict[str, Any], num: str) -> bool:
+    """Счёт ГД (САБ): в номере «САБ» (или латинское «SAB») либо создатель — ГД."""
+    if str(inv.get("creator_role") or "").lower() == "gd":
+        return True
+    n = str(num or "").upper()
+    return "САБ" in n or "SAB" in n
+
+
 def new_object_card_text(inv: dict[str, Any], manager_label: str = "") -> str:
     inv_id = int(inv["id"])
     num = inv.get("invoice_number") or f"#{inv_id}"
@@ -38,8 +67,12 @@ def new_object_card_text(inv: dict[str, Any], manager_label: str = "") -> str:
         amount = 0.0
     if amount:
         items.append(("Сумма", f"{amount:,.0f}₽".replace(",", " ")))
-    if manager_label:
-        items.append(("Менеджер", manager_label))
+    # САБ (счёт ГД): в «Менеджер» пишем «САБ», как в карточке «🔨 Новый счёт»
+    # (слово владельца 01.01.2027) — а не имя создателя-ГД.
+    if _is_sab_invoice(inv, num):
+        items.append(("Менеджер", "САБ"))
+    elif manager_label:
+        items.append(("Менеджер", _short_manager_label(manager_label)))
     return format_card_section(
         emoji="🏗",
         title="Новый объект",

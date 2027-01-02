@@ -254,9 +254,36 @@ def test_new_object_card_goes_to_installer(tmp_path) -> None:
     text, kb = inst_msgs[0]
     assert "Новый объект" in text
     assert "311226-1КВ" in text
+    mgr_line = next(ln for ln in text.splitlines() if "Менеджер:" in ln).replace("</pre>", "")
+    assert mgr_line.strip() == "Менеджер: Менеджер Тест", mgr_line
+    assert "…" not in mgr_line, mgr_line
     assert _callbacks(kb) == [f"instwork:take:{inv_id}"]
     assert "Взять в работу" in _texts(kb)[0]
     assert fresh.get("new_object_notified_at"), fresh
+
+
+def test_new_object_card_sab_manager_label() -> None:
+    """САБ-счёт (создатель ГД): «Менеджер: САБ»; КВ-счёт — имя менеджера."""
+    from app.services.new_object import new_object_card_text
+
+    text = new_object_card_text(
+        {"id": 95, "invoice_number": "261224-2САБ",
+         "object_address": "Москва. Ленинский пр-т,38А/1.корп.В",
+         "client_name": "Элеонора", "amount": 553000.0, "creator_role": "gd"},
+        "ИнфоПерегородки (@Crimskiy)",
+    )
+    assert "Менеджер: САБ" in text
+    assert "ИнфоПерегородки" not in text
+    assert "Адрес: Ленинский пр-т" in text
+
+    kv = new_object_card_text(
+        {"id": 93, "invoice_number": "261130-1КВ",
+         "object_address": "Москва, Поселок Газопровод, 101к10",
+         "client_name": "ООО Тест", "amount": 135000.0, "creator_role": "manager_kv"},
+        "Кирилл (@vinogradovvKK)",
+    )
+    assert "Менеджер: Кирилл" in kv
+    assert "САБ" not in kv
 
 
 def test_close_material_requests_for_payment_group(tmp_path, monkeypatch) -> None:
