@@ -27,7 +27,7 @@ def test_matrix_row_address_left_icons_right_edge_32():
     assert vw(head) == 32
 
 
-def test_matrix_no_separator_lines(monkeypatch):
+def test_matrix_separator_half_line_before_credit_group(monkeypatch):
     import asyncio
     import app.rp_start_card as rsc
 
@@ -42,9 +42,10 @@ def test_matrix_no_separator_lines(monkeypatch):
     monkeypatch.setattr(rsc, "_load", fake_load)
     txt = asyncio.run(rsc._matrix(object(), show_legend=False))
     lines = txt.splitlines()
-    # черты в матрице нет вообще (owner 02.01.2027 — «убери вообще»)
-    assert not any("━" in x for x in lines)
-    assert lines[lines.index("◎ Кред.") - 1].startswith("Красноп…")
+    # одна черта — до половины строки, перед «◎ Кред.» (owner 02.01.2027); перед «Итого» черты нет
+    sep_line = "━" * (32 // 2)
+    assert lines[lines.index("◎ Кред.") - 1] == sep_line
+    assert [x for x in lines if "━" in x] == [sep_line]
     i_it = [i for i, x in enumerate(lines) if x.startswith("Итого: 2")][0]
     assert lines[i_it - 1].startswith("Химки")
 
@@ -63,7 +64,7 @@ def test_matrix_no_credit_no_separator_before_absent_group(monkeypatch):
     txt = asyncio.run(rsc._matrix(object(), show_legend=False))
     lines = txt.splitlines()
     assert "◎ Кред." not in lines
-    assert lines.count("━" * 14) == 0
+    assert not any("━" in x for x in lines)
 
 
 def test_matrix_gd_width_43_icons_at_right_edge(monkeypatch):
@@ -88,3 +89,4 @@ def test_matrix_gd_width_43_icons_at_right_edge(monkeypatch):
     row_kr = [x for x in lines if x.startswith("Химки")][0]
     assert vw(row_bn) == 43 and row_bn.startswith("Красноп… ")
     assert vw(row_kr) == 43 and row_kr.startswith("Химки    ")
+    assert lines[lines.index("◎ Кред.") - 1] == "━" * (43 // 2)
