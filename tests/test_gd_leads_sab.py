@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Секция «Лиды» ГД-карточки: статистика лидов, взятых САБ (owner 02.01.2027)."""
+"""Секция «Лиды» ГД-карточки: строка «САБ» — лиды, взятые САБ за месяц (owner 02.01.2027)."""
 import asyncio
 from datetime import datetime, timezone
 
@@ -7,17 +7,20 @@ from app.db import Database
 from app.utils import format_leads_section
 
 
-def test_leads_section_renders_sab_group_only_when_passed():
+def test_leads_section_renders_sab_line_only_when_passed():
     gd_txt = format_leads_section(
         emoji="⏰", title="Лиды", today=5, month=20,
         mgr_rows=[("КВ", "12")], src_rows=[],
-        sab_today=1, sab_month=18,
+        sab_month=18,
     )
-    assert "◎ САБ" in gd_txt
     lines = gd_txt.split("\n")
-    i = lines.index("   ◎ САБ")
-    assert lines[i + 1].strip().startswith("Сегодня") and lines[i + 1].endswith("1")
-    assert lines[i + 2].strip().startswith("За месяц") and lines[i + 2].endswith("18")
+    sab = [ln for ln in lines if ln.strip().startswith("САБ")]
+    assert len(sab) == 1, lines
+    assert sab[0].startswith("   САБ"), repr(sab[0])
+    assert sab[0].endswith("18"), repr(sab[0])
+    i = lines.index(sab[0])
+    assert lines[i - 1].strip().startswith("За месяц")
+    assert "◎ САБ" not in gd_txt
 
     rp_txt = format_leads_section(
         emoji="⏰", title="Лиды", today=5, month=20,
