@@ -2869,13 +2869,19 @@ async def build_gd_sync_card_text(
     # (категоризир. by_source: source→тег→имя). Масс-импорт исключён в get_lead_stats_v2.
     leads_today = 0
     leads_month = 0
+    sab_today = 0
+    sab_month = 0
     _lead_mgr_rows: list[tuple[str, str]] = []
     _lead_src_rows: list[tuple[str, str]] = []
     try:
-        _lstats = await db.get_lead_stats_v2()
+        _lstats = await db.get_lead_stats_v2(claimed_by_id=user_id)
         _ltot = (_lstats or {}).get("totals") or {}
         leads_today = int(_ltot.get("today") or 0)
         leads_month = int(_ltot.get("month") or 0)
+        # Лиды, взятые САБ (ГД): claimed_by = user_id (owner 02.01.2027).
+        _lsab = (_lstats or {}).get("sab_claimed") or {}
+        sab_today = int(_lsab.get("today") or 0)
+        sab_month = int(_lsab.get("month") or 0)
 
         # Менеджер (E): responsible_user_id → метка из карты AMO; агрегируем за месяц.
         _user_map = getattr(config, "amocrm_user_map", {}) or {}
@@ -2951,6 +2957,8 @@ async def build_gd_sync_card_text(
             month=leads_month,
             mgr_rows=_lead_mgr_rows,
             src_rows=_lead_src_rows,
+            sab_today=sab_today,
+            sab_month=sab_month,
         )
     )
 
@@ -4491,6 +4499,8 @@ def format_leads_section(
     mgr_rows: list[tuple[str, str]],
     src_rows: list[tuple[str, str]],
     funnel_rows: list[tuple[str, str]] | None = None,
+    sab_today: int | None = None,
+    sab_month: int | None = None,
     width: int = 32,
     show_header_total: bool = False,
 ) -> str:
@@ -4516,6 +4526,10 @@ def format_leads_section(
         _line(INDENT, "Сегодня", str(today)),
         _line(INDENT, "За месяц", str(month)),
     ]
+    if sab_today is not None and sab_month is not None:
+        body_lines.append(f"{INDENT}{MARK}САБ")
+        body_lines.append(_line(SUB, "Сегодня", str(sab_today)))
+        body_lines.append(_line(SUB, "За месяц", str(sab_month)))
     if mgr_rows:
         body_lines.append(f"{INDENT}{MARK}Менеджеры")
         body_lines.extend(_line(SUB, lbl, val) for lbl, val in mgr_rows)

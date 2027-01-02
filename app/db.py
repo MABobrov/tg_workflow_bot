@@ -9844,7 +9844,9 @@ class Database:
         }
 
     async def get_lead_stats_v2(
-        self, user_map: dict[int, str] | None = None
+        self,
+        user_map: dict[int, str] | None = None,
+        claimed_by_id: int | None = None,
     ) -> dict[str, Any]:
         """V2: статистика лидов из таблицы `leads` (реальный источник, 1600+ записей).
 
@@ -9934,6 +9936,19 @@ class Database:
             dict(row) if row
             else {"today": 0, "week": 0, "month": 0, "prev_month": 0, "total": 0}
         )
+
+        # Лиды, взятые САБ (ГД): claimed_by = telegram_id ГД (owner 02.01.2027).
+        sab_claimed: dict[str, int] = {
+            "today": 0, "week": 0, "month": 0, "prev_month": 0, "total": 0
+        }
+        if claimed_by_id:
+            cur = await self.conn.execute(
+                f"SELECT {_period_clauses} FROM leads WHERE claimed_by = ? {exc_clause}",
+                (int(claimed_by_id),),
+            )
+            row = await cur.fetchone()
+            if row:
+                sab_claimed = dict(row)
 
         cur = await self.conn.execute(
             f"SELECT COUNT(*) FROM leads WHERE claimed_by IS NOT NULL {exc_clause}"
@@ -10118,6 +10133,7 @@ class Database:
             "by_responsible": by_responsible,
             "by_manager_eff": mgr_eff_bucket,
             "unclaimed": unclaimed,
+            "sab_claimed": sab_claimed,
             "totals": totals,
             "claimed_total": claimed_total,
             "by_source": by_source,
